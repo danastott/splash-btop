@@ -1,0 +1,440 @@
+//! A lenient view of `GET /status` (schema 8): every field optional and
+//! every lookup a dictionary dig, so a field splash adds, drops, or retypes
+//! can never blank the whole document the way one bad `Decodable` would.
+//! splashmenubar's StatusClient decodes a fixed subset; this reads the same
+//! schema but fails per-field instead of per-document.
+
+use serde_json::Value;
+
+/// One in-flight request as `GET /status`'s `active_requests` reports it.
+#[derive(Debug, Clone)]
+pub struct ActiveRequest {
+    pub id: i64,
+    pub phase: String,
+    pub priority: String,
+    pub prompt_tokens: i64,
+    pub prompt_processed: i64,
+    pub generated_tokens: i64,
+    pub max_new_tokens: i64,
+    pub kv_mode: String,
+    pub age_ms: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct StatusDoc {
+    pub raw: Value,
+}
+
+fn as_i64_lenient(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))
+}
+
+
+// The accessor macros below generate the field diggers; macro_rules must
+// live at module scope, and are invoked inside the impl.
+macro_rules! num_accessors {
+    ($($name:ident => [$($key:literal),* $(,)?] $(,)?)*) => {
+        $(
+            pub fn $name(&self) -> Option<f64> { self.num(&[$($key),*]) }
+        )*
+    };
+}
+macro_rules! int_accessors {
+    ($($name:ident => [$($key:literal),* $(,)?] $(,)?)*) => {
+        $(
+            pub fn $name(&self) -> Option<i64> { self.int(&[$($key),*]) }
+        )*
+    };
+}
+macro_rules! str_accessors {
+    ($($name:ident => [$($key:literal),* $(,)?] $(,)?)*) => {
+        $(
+            pub fn $name(&self) -> Option<&str> { self.string(&[$($key),*]) }
+        )*
+    };
+}
+macro_rules! bool_accessors {
+    ($($name:ident => [$($key:literal),* $(,)?] $(,)?)*) => {
+        $(
+            pub fn $name(&self) -> Option<bool> { self.boolean(&[$($key),*]) }
+        )*
+    };
+}
+
+// The accessor surface mirrors splash's /status schema (the subset
+// splashmenubar's StatusClient decodes, plus the fields the TUI shows);
+// accessors for fields not rendered today are kept — splash versions
+// move — so they are allowed as dead code rather than deleted.
+#[allow(dead_code)]
+impl StatusDoc {
+    pub fn parse(body: &[u8]) -> Result<Self, serde_json::Error> {
+        Ok(StatusDoc {
+            raw: serde_json::from_slice(body)?,
+        })
+    }
+
+    fn get(&self, path: &[&str]) -> Option<&Value> {
+        let mut cur = &self.raw;
+        for key in path {
+            cur = cur.get(*key)?;
+        }
+        Some(cur)
+    }
+
+    pub fn num(&self, path: &[&str]) -> Option<f64> {
+        self.get(path).and_then(Value::as_f64)
+    }
+
+    pub fn int(&self, path: &[&str]) -> Option<i64> {
+        self.get(path).and_then(as_i64_lenient)
+    }
+
+    pub fn string(&self, path: &[&str]) -> Option<&str> {
+        self.get(path).and_then(Value::as_str)
+    }
+
+    pub fn boolean(&self, path: &[&str]) -> Option<bool> {
+        self.get(path).and_then(Value::as_bool)
+    }
+
+    pub fn list(&self, path: &[&str]) -> Option<&Vec<Value>> {
+        self.get(path).and_then(Value::as_array)
+    }
+
+    // The accessors below are the fields the TUI shows; each is a dig plus
+    // a type coercion, missing or mistyped reading as None.
+
+
+    // MARK: - Identity & state
+
+    int_accessors! {
+        schema_version => ["schema_version"],
+        maximum_context_tokens => ["maximum_context_tokens"],
+        server_pid => ["instance", "pid"],
+        bind_port => ["instance", "port"],
+    }
+    str_accessors! {
+        thermal_state => ["thermal_state"],
+        memory_pressure => ["memory_pressure"],
+        served_model => ["instance", "model"],
+        bind_host => ["instance", "host"],
+        build_id => ["identity", "cache", "build_id"],
+    }
+    bool_accessors! {
+        ready => ["ready"],
+    }
+    num_accessors! {
+        started_at => ["instance", "started_at"],
+    }
+
+    /// splash's /status always carries an `instance` block naming the
+    /// server's pid and port (splashmenubar's isSplash check).
+    pub fn is_splash(&self) -> bool {
+        self.server_pid().is_some()
+    }
+
+    /// Seconds the server has been up (0 when the clock or field is absent).
+    pub fn uptime_seconds(&self) -> f64 {
+        self.started_at()
+            .map(|t| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                (now - t).max(0.0)
+            })
+            .unwrap_or(0.0)
+    }
+
+    // MARK: - Throughput
+
+    num_accessors! {
+        prefill_tps => ["metrics", "prefill_tokens_per_second"],
+        decode_tps => ["metrics", "decode_tokens_per_second"],
+        prefill_input_tokens => ["metrics", "prefill_input_tokens"],
+        decode_output_tokens => ["metrics", "decode_output_tokens"],
+        ttft_p50_ms => ["metrics", "ttft_ms", "p50"],
+        ttft_p95_ms => ["metrics", "ttft_ms", "p95"],
+        itl_p50_ms => ["metrics", "itl_ms", "p50"],
+        itl_p95_ms => ["metrics", "itl_ms", "p95"],
+        draft_acceptance => ["metrics", "draft_acceptance_rate"],
+        current_decode_tps => ["metrics", "current_decode_batch", "tokens_per_second"],
+    }
+    int_accessors! {
+        current_decode_width => ["metrics", "current_decode_batch", "width"],
+    }
+
+    // MARK: - Scheduler, admission, requests
+
+    int_accessors! {
+        queued => ["scheduler", "queued"],
+        prefilling => ["scheduler", "prefilling"],
+        decoding => ["scheduler", "decoding"],
+        waiting_resources => ["scheduler", "waiting_resources"],
+        admission_waiting => ["admission", "waiting"],
+        requests_submitted => ["requests", "submitted"],
+        requests_completed => ["requests", "completed"],
+        requests_cancelled => ["requests", "cancelled"],
+        requests_timed_out => ["requests", "timed_out"],
+        requests_failed => ["requests", "failed"],
+        http_active => ["http", "requests", "active"],
+        http_capacity => ["http", "requests", "capacity"],
+        connections_active => ["http", "connections", "active"],
+        connections_capacity => ["http", "connections", "capacity"],
+    }
+    num_accessors! {
+        admission_oldest_wait_ms => ["admission", "oldest_wait_ms"],
+    }
+
+    pub fn active_requests(&self) -> Vec<ActiveRequest> {
+        let Some(list) = self.list(&["active_requests"]) else {
+            return Vec::new();
+        };
+        list.iter()
+            .filter_map(|r| {
+                let id = as_i64_lenient(r.get("id")?)?;
+                Some(ActiveRequest {
+                    id,
+                    phase: r.get("phase").and_then(Value::as_str).unwrap_or("?").to_string(),
+                    priority: r
+                        .get("priority")
+                        .and_then(Value::as_str)
+                        .unwrap_or("normal")
+                        .to_string(),
+                    prompt_tokens: r.get("prompt_tokens").and_then(as_i64_lenient).unwrap_or(0),
+                    prompt_processed: r
+                        .get("prompt_processed")
+                        .and_then(as_i64_lenient)
+                        .unwrap_or(0),
+                    generated_tokens: r
+                        .get("generated_tokens")
+                        .and_then(as_i64_lenient)
+                        .unwrap_or(0),
+                    max_new_tokens: r
+                        .get("max_new_tokens")
+                        .and_then(as_i64_lenient)
+                        .unwrap_or(0),
+                    kv_mode: r.get("kv_mode").and_then(Value::as_str).unwrap_or("?").to_string(),
+                    age_ms: r.get("age_ms").and_then(Value::as_f64).unwrap_or(0.0),
+                })
+            })
+            .collect()
+    }
+
+    // MARK: - Memory
+
+    num_accessors! {
+        charged_bytes => ["memory_governor", "charged_bytes"],
+        memory_limit_bytes => ["memory_governor", "limit_bytes"],
+        headroom_bytes => ["memory_governor", "headroom_bytes"],
+        allocated_bytes => ["memory_actual", "allocated_bytes"],
+        current_memory_bytes => ["memory_actual", "current_bytes"],
+        peak_memory_bytes => ["memory_actual", "peak_bytes"],
+        physical_memory_bytes => ["memory_plan", "device", "physical_memory_bytes"],
+    }
+    str_accessors! {
+        governor_pressure => ["memory_governor", "system_pressure"],
+        device_name => ["memory_plan", "device", "device_name"],
+    }
+    int_accessors! {
+        denied_reservations => ["memory_governor", "denied_reservations"],
+        gpu_core_count => ["memory_plan", "device", "gpu_core_count"],
+        concurrent_request_limit => ["memory_plan", "budget", "concurrent_requests"],
+        kv_capacity_tokens => ["memory_plan", "budget", "kv_capacity_tokens"],
+    }
+
+    // MARK: - KV, states, cache, disk
+
+    int_accessors! {
+        kv_pages_allocated => ["kv", "pages_allocated"],
+        kv_pages_active => ["kv", "pages_active"],
+        kv_pages_cache => ["kv", "pages_cache"],
+        kv_pages_free => ["kv", "pages_free"],
+        state_entries => ["state", "entries"],
+        state_in_use => ["state", "in_use"],
+    }
+    num_accessors! {
+        kv_allocated_bytes => ["kv", "allocated_bytes"],
+        state_bytes => ["state", "bytes"],
+        cache_block_hit_rate => ["cache", "hit_rate"],
+        cache_token_hit_rate => ["cache", "token_hit_rate"],
+        cache_prompt_tokens => ["cache", "prompt_tokens"],
+        cache_reused_tokens => ["cache", "reused_tokens"],
+        cache_kv_disk_hit_tokens => ["cache", "kv_disk_hit_tokens"],
+        disk_used_bytes => ["disk", "used_bytes"],
+        disk_limit_bytes => ["disk", "limit_bytes"],
+        disk_volume_available_bytes => ["disk", "volume_available_bytes"],
+        disk_written_last_hour_bytes => ["disk", "written_last_hour_bytes"],
+    }
+
+    /// splash reports `disk.writes_gated` as a yes/no string in some schema
+    /// versions; anything unrecognized reads as not gated.
+    pub fn disk_writes_gated(&self) -> bool {
+        self.string(&["disk", "writes_gated"]) == Some("yes")
+    }
+
+    // MARK: - Weights & transport
+
+    bool_accessors! {
+        weights_released => ["weights", "released"],
+        weights_restoring => ["weights", "restoring"],
+        transport_ready => ["transport", "ready"],
+        transport_stopped => ["transport", "stopped"],
+        vision => ["vision"],
+    }
+    num_accessors! {
+        idle_release_seconds => ["weights", "idle_release_seconds"],
+    }
+
+    // MARK: - Model capabilities
+
+    pub fn input_modalities(&self) -> Vec<String> {
+        self.get(&["input_modalities"])
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A trimmed-but-real shape of splash's schema-8 /status.
+    const FIXTURE: &str = r#"{
+      "schema_version": 8,
+      "ready": true,
+      "maximum_context_tokens": 1048576,
+      "memory_pressure": "normal",
+      "thermal_state": "nominal",
+      "instance": {
+        "id": "abc", "pid": 93793,
+        "model": "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
+        "host": "127.0.0.1", "port": 8000,
+        "started_at": 1796842250.8
+      },
+      "scheduler": { "queued": 0, "prefilling": 1, "decoding": 2 },
+      "requests": { "submitted": 2854, "completed": 2819,
+                    "cancelled": 35, "timed_out": 0, "failed": 0 },
+      "metrics": {
+        "prefill_tokens_per_second": 931.79,
+        "decode_tokens_per_second": 295.17,
+        "ttft_ms": { "p50": 100.5, "p95": 200.5 },
+        "itl_ms": { "p50": 7.6, "p95": 21.6 },
+        "draft_acceptance_rate": 0.626,
+        "current_decode_batch": { "width": 1, "tokens_per_second": 66.4 }
+      },
+      "memory_governor": {
+        "charged_bytes": 30254171136, "limit_bytes": 54549532836,
+        "system_pressure": "normal", "denied_reservations": 6038
+      },
+      "memory_actual": { "allocated_bytes": 29240165376,
+                         "peak_bytes": 52386381824 },
+      "cache": { "hit_rate": 0.9947, "token_hit_rate": 0.9258,
+                 "prompt_tokens": 7784609, "reused_tokens": 7206944 },
+      "disk": { "used_bytes": 34359312384, "limit_bytes": 34359738368,
+                "writes_gated": "no" },
+      "kv": { "pages_allocated": 6656, "pages_active": 0 },
+      "state": { "entries": 1406 },
+      "weights": { "released": false, "idle_release_seconds": 600 },
+      "vision": true,
+      "input_modalities": ["text", "image", "pdf"],
+      "active_requests": [
+        { "id": 2858, "phase": "decode", "priority": "normal",
+          "prompt_tokens": 38, "prompt_processed": 38,
+          "generated_tokens": 961, "max_new_tokens": 3000,
+          "kv_mode": "resident", "age_ms": 3024.7 }
+      ]
+    }"#;
+
+    fn doc() -> StatusDoc {
+        StatusDoc::parse(FIXTURE.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn test_identity_and_state() {
+        let doc = doc();
+        assert!(doc.is_splash());
+        assert_eq!(doc.schema_version(), Some(8));
+        assert_eq!(doc.ready(), Some(true));
+        assert_eq!(doc.thermal_state(), Some("nominal"));
+        assert_eq!(doc.server_pid(), Some(93793));
+        assert_eq!(doc.bind_port(), Some(8000));
+        assert_eq!(
+            doc.served_model(),
+            Some("unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M")
+        );
+        assert_eq!(doc.maximum_context_tokens(), Some(1_048_576));
+        assert!(doc.uptime_seconds() > 0.0);
+    }
+
+    #[test]
+    fn test_throughput_and_scheduler() {
+        let doc = doc();
+        assert_eq!(doc.prefill_tps(), Some(931.79));
+        assert_eq!(doc.decode_tps(), Some(295.17));
+        assert_eq!(doc.ttft_p50_ms(), Some(100.5));
+        assert_eq!(doc.itl_p95_ms(), Some(21.6));
+        assert_eq!(doc.draft_acceptance(), Some(0.626));
+        assert_eq!(doc.current_decode_width(), Some(1));
+        assert_eq!(doc.prefilling(), Some(1));
+        assert_eq!(doc.decoding(), Some(2));
+        assert_eq!(doc.requests_submitted(), Some(2854));
+        assert_eq!(doc.requests_cancelled(), Some(35));
+    }
+
+    #[test]
+    fn test_memory_and_cache() {
+        let doc = doc();
+        assert_eq!(doc.charged_bytes(), Some(30_254_171_136.0));
+        assert_eq!(doc.memory_limit_bytes(), Some(54_549_532_836.0));
+        assert_eq!(doc.peak_memory_bytes(), Some(52_386_381_824.0));
+        assert_eq!(doc.cache_block_hit_rate(), Some(0.9947));
+        assert_eq!(doc.kv_pages_allocated(), Some(6656));
+        assert_eq!(doc.state_entries(), Some(1406));
+        assert!(!doc.disk_writes_gated());
+        assert_eq!(doc.vision(), Some(true));
+        assert_eq!(doc.input_modalities(), vec!["text", "image", "pdf"]);
+    }
+
+    #[test]
+    fn test_active_requests() {
+        let doc = doc();
+        let active = doc.active_requests();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, 2858);
+        assert_eq!(active[0].phase, "decode");
+        assert_eq!(active[0].prompt_tokens, 38);
+        assert_eq!(active[0].generated_tokens, 961);
+        assert_eq!(active[0].max_new_tokens, 3000);
+        assert_eq!(active[0].kv_mode, "resident");
+        assert!((active[0].age_ms - 3024.7).abs() < 0.1);
+    }
+
+    #[test]
+    fn test_writes_gated_string() {
+        let yes = StatusDoc::parse(br#"{"instance":{"pid":1},"disk":{"writes_gated":"yes"}}"#).unwrap();
+        assert!(yes.disk_writes_gated());
+        let no = StatusDoc::parse(br#"{"instance":{"pid":1},"disk":{"writes_gated":"no"}}"#).unwrap();
+        assert!(!no.disk_writes_gated());
+    }
+
+    #[test]
+    fn test_non_splash_document() {
+        let doc = StatusDoc::parse(br#"{"hello":"world"}"#).unwrap();
+        assert!(!doc.is_splash());
+        assert_eq!(doc.decode_tps(), None);
+        assert!(doc.active_requests().is_empty());
+        assert!(doc.input_modalities().is_empty());
+    }
+
+    #[test]
+    fn test_invalid_json_throws() {
+        assert!(StatusDoc::parse(b"not json").is_err());
+    }
+}

@@ -1,0 +1,216 @@
+//! Everything one tick collected: what the TUI renders and what --json
+//! prints.
+
+use std::path::PathBuf;
+
+use serde_json::{json, Map, Value};
+
+use crate::client::ModelInfo;
+use crate::harness::HarnessConfigState;
+use crate::logtail::{LogEvent, LogRequest};
+use crate::processes::Session;
+use crate::status::StatusDoc;
+use crate::sysmon::Usage;
+
+#[derive(Default)]
+pub struct Snapshot {
+    pub timestamp: String,
+    pub port: Option<u16>,
+    pub discovery_source: Option<String>,
+    pub server_pid: Option<i64>,
+    pub status: Option<StatusDoc>,
+    pub models: Vec<ModelInfo>,
+    pub fetch_error: Option<String>,
+    pub sessions: Vec<Session>,
+    pub harness_states: Vec<(String, String, HarnessConfigState)>,
+    pub log_path: Option<PathBuf>,
+    pub log_finished: Vec<LogRequest>,
+    pub log_open: Vec<LogRequest>,
+    pub log_events: Vec<LogEvent>,
+    pub usage: Usage,
+}
+
+fn log_request_json(r: &LogRequest) -> Value {
+    let mut d = json!({ "started": r.is_started });
+    if let Some(id) = r.request_id {
+        d["request_id"] = json!(id);
+    }
+    if let Some(clock) = &r.clock {
+        d["clock"] = json!(clock);
+    }
+    if let Some(v) = r.input {
+        d["input_tokens"] = json!(v);
+    }
+    if let Some(v) = r.cached {
+        d["cached_tokens"] = json!(v);
+    }
+    if let Some(v) = r.deduplicated {
+        d["deduplicated_tokens"] = json!(v);
+    }
+    if let Some(v) = r.output {
+        d["output_tokens"] = json!(v);
+    }
+    if let Some(v) = r.ttft_seconds {
+        d["ttft_seconds"] = json!(v);
+    }
+    if let Some(v) = r.tokens_per_second {
+        d["tokens_per_second"] = json!(v);
+    }
+    if let Some(v) = r.tokens_per_cycle {
+        d["tokens_per_cycle"] = json!(v);
+    }
+    if r.retried {
+        d["retried"] = json!(true);
+    }
+    d
+}
+
+impl Snapshot {
+    /// The JSON form for --json: the raw /status document, the sessions and
+    /// their markers, the harness configuration states, the request data,
+    /// and the host readings.
+    pub fn to_json(&self, version: &str) -> Value {
+        let mut server = Map::new();
+        if let Some(port) = self.port {
+            server.insert("port".into(), json!(port));
+        }
+        if let Some(pid) = self.server_pid {
+            server.insert("pid".into(), json!(pid));
+        }
+        if let Some(source) = &self.discovery_source {
+            server.insert("source".into(), json!(source));
+        }
+        if let Some(doc) = &self.status {
+            server.insert("status".into(), doc.raw.clone());
+        }
+        if let Some(err) = &self.fetch_error {
+            server.insert("error".into(), json!(err));
+        }
+
+        let mut requests = Map::new();
+        if let Some(doc) = &self.status {
+            requests.insert(
+                "active".into(),
+                Value::Array(
+                    doc.active_requests()
+                        .iter()
+                        .map(|r| {
+                            json!({
+                                "id": r.id,
+                                "phase": r.phase,
+                                "priority": r.priority,
+                                "prompt_tokens": r.prompt_tokens,
+                                "prompt_processed": r.prompt_processed,
+                                "generated_tokens": r.generated_tokens,
+                                "max_new_tokens": r.max_new_tokens,
+                                "kv_mode": r.kv_mode,
+                                "age_ms": r.age_ms,
+                            })
+                        })
+                        .collect(),
+                ),
+            );
+            requests.insert(
+                "counters".into(),
+                json!({
+                    "submitted": doc.requests_submitted().unwrap_or(0),
+                    "completed": doc.requests_completed().unwrap_or(0),
+                    "cancelled": doc.requests_cancelled().unwrap_or(0),
+                    "timed_out": doc.requests_timed_out().unwrap_or(0),
+                    "failed": doc.requests_failed().unwrap_or(0),
+                }),
+            );
+        }
+        if let Some(path) = &self.log_path {
+            requests.insert("log".into(), json!(path.display().to_string()));
+        }
+        requests.insert(
+            "finished".into(),
+            Value::Array(self.log_finished.iter().map(log_request_json).collect()),
+        );
+        requests.insert(
+            "open".into(),
+            Value::Array(self.log_open.iter().map(log_request_json).collect()),
+        );
+
+        let mut system = Map::new();
+        if let Some(cpu) = self.usage.cpu {
+            system.insert("cpu".into(), json!(cpu));
+        }
+        if let Some(used) = self.usage.memory_used {
+            system.insert("memory_used_bytes".into(), json!(used));
+            if let Some(total) = self.usage.memory_total {
+                system.insert("memory_total_bytes".into(), json!(total));
+                if total > 0 {
+                    system.insert("memory".into(), json!(used as f64 / total as f64));
+                }
+            }
+        }
+
+        json!({
+            "tool": "splash-btop",
+            "version": version,
+            "timestamp": self.timestamp,
+            "server": Value::Object(server),
+            "models": Value::Array(self.models.iter().map(|m| json!({
+                "id": m.id,
+                "context_length": m.context_length,
+                "vision": m.vision,
+                "modalities": m.modalities,
+                "reasoning_efforts": m.reasoning_efforts,
+                "default_reasoning": m.default_reasoning,
+            })).collect()),
+            "sessions": Value::Array(self.sessions.iter().map(|s| {
+                let mut d = json!({
+                    "harness": s.harness.id,
+                    "name": s.harness.name,
+                    "pid": s.pid,
+                    "ppid": s.ppid,
+                    "elapsed": s.elapsed,
+                    "connected": s.connected(),
+                    "command": s.command,
+                });
+                if let Some(marker) = &s.marker {
+                    d["marker"] = json!(marker);
+                }
+                if let Some(port) = s.port {
+                    d["port"] = json!(port);
+                }
+                if let Some(cwd) = &s.cwd {
+                    d["cwd"] = json!(cwd);
+                }
+                if let Some(branch) = &s.branch {
+                    d["branch"] = json!(branch);
+                }
+                d
+            }).collect()),
+            "harness_config": Value::Array(self.harness_states.iter().map(|(id, name, state)| {
+                let mut d = json!({ "id": id, "name": name });
+                match state {
+                    HarnessConfigState::Connected => {
+                        d["state"] = json!("connected");
+                    }
+                    HarnessConfigState::Elsewhere(url) => {
+                        d["state"] = json!("elsewhere");
+                        d["url"] = json!(url);
+                    }
+                    HarnessConfigState::NotConfigured => {
+                        d["state"] = json!("not_configured");
+                    }
+                    HarnessConfigState::Unreadable(why) => {
+                        d["state"] = json!("unreadable");
+                        d["detail"] = json!(why);
+                    }
+                }
+                d
+            }).collect()),
+            "requests": Value::Object(requests),
+            "events": Value::Array(self.log_events.iter().map(|e| json!({
+                "kind": e.kind,
+                "text": e.text,
+                "clock": e.clock,
+            })).collect()),
+            "system": Value::Object(system),
+        })
+    }
+}

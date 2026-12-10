@@ -1,0 +1,471 @@
+//! splash-btop — a terminal monitor for the Splash harness.
+//!
+//! Like abtop, but for Splash: it watches the local inference server
+//! (/status), the coding-agent sessions connected to it, and the requests
+//! flowing through — read-only, no keys, no configuration changes.
+
+mod client;
+mod config;
+mod discovery;
+mod formatters;
+mod harness;
+mod history;
+mod http;
+mod logtail;
+mod procutil;
+mod processes;
+mod snapshot;
+mod status;
+mod sysmon;
+mod term;
+mod ui;
+
+use std::io::{IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::{
+    backend::{CrosstermBackend, TestBackend},
+    Terminal,
+};
+
+use crate::client::ModelInfo;
+use crate::discovery::{Attempt, Discovered};
+use crate::history::{History, Sample};
+use crate::logtail::RequestLog;
+use crate::processes::Session;
+use crate::snapshot::Snapshot;
+use crate::sysmon::{SysMon, Usage};
+use crate::ui::UiData;
+
+static QUIT: AtomicBool = AtomicBool::new(false);
+
+fn install_signal_handlers() {
+    // Ctrl-C / SIGTERM set the flag; the event loop notices and restores
+    // the terminal on the way out.
+    let _ = ctrlc::set_handler(|| QUIT.store(true, Ordering::Relaxed));
+}
+
+#[derive(Default)]
+struct Options {
+    port: Option<u16>,
+    interval: Option<f64>,
+    once: bool,
+    json: bool,
+    no_color: bool,
+    theme: Option<String>,
+    log: Option<String>,
+    help: bool,
+    version: bool,
+}
+
+const USAGE: &str = "\
+splash-btop — a terminal monitor for the Splash harness
+
+usage: splash-btop [options]
+
+options:
+  --port PORT        watch this port instead of discovering one (forces it)
+  --interval SEC     refresh interval in seconds (default 1.0)
+  --once             print one snapshot and exit
+  --json             print one JSON snapshot and exit (for scripts)
+  --no-color         disable ANSI color
+  --theme NAME       default | dracula | light (t cycles at runtime)
+  --log PATH         tail this splash server log for request history
+  -h, --help         this help
+  --version          print the version
+
+keys:
+  q quit · r refresh · ↑/↓ select session · enter expand command
+  t cycle theme · ? help
+
+discovery order: --port (forces it), $SPLASH_PORT, splash's
+serve-<port>.json records, running splash server processes, then common
+ports. Read-only: it never changes your server or harness configuration.
+
+config: ~/.config/splash-btop/config.json (port, interval, theme)
+";
+
+fn parse_options(args: Vec<String>) -> Result<Options, String> {
+    let mut o = Options::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].clone();
+        match arg.as_str() {
+            "--port" => {
+                i += 1;
+                let v = args.get(i).ok_or("--port needs a value")?;
+                let port: u16 = v
+                    .parse()
+                    .map_err(|_| "--port needs a number in 1...65535".to_string())?;
+                if port == 0 {
+                    return Err("--port needs a number in 1...65535".to_string());
+                }
+                o.port = Some(port);
+            }
+            "--interval" => {
+                i += 1;
+                let v = args.get(i).ok_or("--interval needs a value")?;
+                let interval: f64 = v
+                    .parse()
+                    .map_err(|_| "--interval needs seconds ≥ 0.1".to_string())?;
+                if interval < 0.1 {
+                    return Err("--interval needs seconds ≥ 0.1".to_string());
+                }
+                o.interval = Some(interval);
+            }
+            "--once" => o.once = true,
+            "--json" => o.json = true,
+            "--no-color" => o.no_color = true,
+            "--theme" => {
+                i += 1;
+                o.theme = Some(args.get(i).ok_or("--theme needs a value")?.clone());
+            }
+            "--log" => {
+                i += 1;
+                o.log = Some(args.get(i).ok_or("--log needs a value")?.clone());
+            }
+            "-h" | "--help" => o.help = true,
+            "--version" => o.version = true,
+            other => return Err(format!("unknown option {other}")),
+        }
+        i += 1;
+    }
+    Ok(o)
+}
+
+struct App {
+    opts: Options,
+    config: config::AppConfig,
+    theme: &'static ui::Palette,
+    color: bool,
+    interval: f64,
+    forced_port: Option<u16>,
+    preferred_port: Option<u16>,
+    sysmon: SysMon,
+    history: History,
+    logtail: RequestLog,
+    server: Option<Discovered>,
+    models: Vec<ModelInfo>,
+    fetch_error: Option<String>,
+    last_attempts: Vec<Attempt>,
+    sessions: Vec<Session>,
+    usage: Usage,
+    harness_states: Vec<(String, String, harness::HarnessConfigState)>,
+    snap: Snapshot,
+    selected: usize,
+    expanded: bool,
+    help: bool,
+    tick_count: u64,
+}
+
+impl App {
+    fn new(opts: Options) -> App {
+        let config = config::load();
+        let theme_name = opts
+            .theme
+            .as_deref()
+            .or(config.theme.as_deref())
+            .unwrap_or("default");
+        let theme = ui::theme_named(theme_name).unwrap_or(&ui::THEMES[0]);
+        let interval = opts.interval.or(config.interval).unwrap_or(1.0);
+        let env_port = std::env::var("SPLASH_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok());
+        let no_color = opts.no_color
+            || std::env::var("NO_COLOR").is_ok()
+            || std::env::var("TERM").as_deref() == Ok("dumb");
+
+        let mut logtail = RequestLog::new();
+        if let Some(path) = &opts.log {
+            logtail.use_log(std::path::PathBuf::from(path));
+        }
+
+        let forced_port = opts.port;
+        let preferred_port = if opts.port.is_none() {
+            config.port.or(env_port)
+        } else {
+            None
+        };
+
+        App {
+            opts,
+            config,
+            theme,
+            color: !no_color,
+            interval,
+            forced_port,
+            preferred_port,
+            sysmon: SysMon::new(),
+            history: History::new(120),
+            logtail,
+            server: None,
+            models: Vec::new(),
+            fetch_error: None,
+            last_attempts: Vec::new(),
+            sessions: Vec::new(),
+            usage: Usage::default(),
+            harness_states: Vec::new(),
+            snap: Snapshot::default(),
+            selected: 0,
+            expanded: false,
+            help: false,
+            tick_count: 0,
+        }
+    }
+
+    // MARK: - One tick
+
+    fn tick(&mut self) {
+        self.tick_count += 1;
+
+        // 1. Find (or re-find) the server. A failed fetch drops `server`,
+        //    so the next tick rediscovers; a forced --port just retries it.
+        if self.server.is_none() {
+            match discovery::resolve(
+                self.forced_port,
+                self.preferred_port,
+                None,
+                None,
+                |port| client::fetch_status(port).map_err(|e| e.to_string()),
+            ) {
+                Ok(found) => {
+                    self.server = Some(found);
+                    self.fetch_error = None;
+                }
+                Err(attempts) => {
+                    self.last_attempts = attempts;
+                    self.server = None;
+                }
+            }
+        }
+        if let Some(server) = self.server.take() {
+            match client::fetch_status(server.port) {
+                Ok(doc) => {
+                    let source = server.source.clone();
+                    let port = server.port;
+                    self.server = Some(Discovered { port, source, doc });
+                    // The model list barely changes; read it every tenth
+                    // tick (and always once).
+                    if self.models.is_empty() || self.tick_count % 10 == 1 {
+                        if let Ok(fresh) = client::fetch_models(port) {
+                            if !fresh.is_empty() {
+                                self.models = fresh;
+                            }
+                        }
+                    }
+                    self.fetch_error = None;
+                }
+                Err(e) => {
+                    self.fetch_error = Some(e.to_string());
+                    self.server = None;
+                }
+            }
+        }
+
+        // 2. Harness configuration states, then coding-agent sessions.
+        self.harness_states = self
+            .server
+            .as_ref()
+            .map(|s| harness::all_states(&harness::HarnessTarget { port: s.port }, None))
+            .unwrap_or_default();
+        self.sessions = processes::scan(
+            self.server.as_ref().map(|s| s.port),
+            self.server.as_ref().and_then(|s| s.doc.served_model()),
+        );
+
+        // 3. The server log, when one exists.
+        self.logtail.poll();
+
+        // 4. Host load, and the sparkline history.
+        self.usage = self.sysmon.sample();
+        let doc = self.server.as_ref().map(|s| &s.doc);
+        self.history.push(Sample {
+            decode_tps: doc.and_then(|d| d.decode_tps()),
+            prefill_tps: doc.and_then(|d| d.prefill_tps()),
+        });
+
+        // 5. The snapshot the TUI and --json render from.
+        self.snap = self.build_snapshot();
+    }
+
+    fn build_snapshot(&self) -> Snapshot {
+        Snapshot {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            port: self.server.as_ref().map(|s| s.port),
+            discovery_source: self.server.as_ref().map(|s| s.source.clone()),
+            server_pid: self.server.as_ref().and_then(|s| s.doc.server_pid()),
+            status: self.server.as_ref().map(|s| s.doc.clone()),
+            models: self.models.clone(),
+            fetch_error: self.fetch_error.clone(),
+            sessions: self.sessions.clone(),
+            harness_states: self.harness_states.clone(),
+            log_path: self.logtail.source_path().map(|p| p.to_path_buf()),
+            log_finished: self.logtail.finished().to_vec(),
+            log_open: self.logtail.open(),
+            log_events: self.logtail.events().to_vec(),
+            usage: self.usage,
+        }
+    }
+
+    fn ui_data(&self) -> UiData<'_> {
+        UiData {
+            snap: &self.snap,
+            theme: self.theme,
+            color: self.color,
+            interval: self.interval,
+            selected: self.selected.min(self.snap.sessions.len().saturating_sub(1)),
+            expanded: self.expanded,
+            help: self.help,
+            attempts: &self.last_attempts,
+            history_decode: self.history.values(|s| s.decode_tps),
+            history_prefill: self.history.values(|s| s.prefill_tps),
+        }
+    }
+
+    // MARK: - Run
+
+    fn run(&mut self) -> std::io::Result<()> {
+        if self.opts.json {
+            self.tick();
+            let value = self.snap.to_json(env!("CARGO_PKG_VERSION"));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value)
+                    .unwrap_or_else(|_| "{}".to_string())
+            );
+            return Ok(());
+        }
+
+        let stdout_tty = std::io::stdout().is_terminal();
+        let stdin_tty = std::io::stdin().is_terminal();
+        if self.opts.once || !stdout_tty || !stdin_tty {
+            if (!stdout_tty || !stdin_tty) && !self.opts.once {
+                eprintln!(
+                    "splash-btop: not a terminal — printing one snapshot \
+                     (use --once or --json explicitly)"
+                );
+            }
+            self.tick();
+            return self.print_once();
+        }
+
+        // Live TUI.
+        term::setup()?;
+        install_signal_handlers();
+        let result = self.event_loop();
+        term::teardown();
+        result
+    }
+
+    fn print_once(&self) -> std::io::Result<()> {
+        let (width, height) = crossterm::terminal::size().unwrap_or((100, 40));
+        if std::io::stdout().is_terminal() {
+            let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
+            let data = self.ui_data();
+            terminal.draw(|frame| ui::render(frame, &data))?;
+            std::io::stdout().flush()?;
+        } else {
+            // Plain text through a TestBackend: no ANSI, scripts read it.
+            let mut terminal = Terminal::new(TestBackend::new(width, height))?;
+            let data = self.ui_data();
+            terminal.draw(|frame| ui::render(frame, &data))?;
+            let buffer = terminal.backend().buffer().clone();
+            let mut out = std::io::stdout();
+            for y in 0..height {
+                let mut line = String::new();
+                for x in 0..width {
+                    line.push_str(buffer[(x, y)].symbol());
+                }
+                writeln!(out, "{}", line.trim_end())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn event_loop(&mut self) -> std::io::Result<()> {
+        let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
+        let mut last_tick = Instant::now() - Duration::from_secs(10); // tick immediately
+        loop {
+            if QUIT.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let timeout = (last_tick + Duration::from_secs_f64(self.interval))
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(100));
+            if event::poll(timeout)? {
+                if let Event::Key(key) = event::read()? {
+                    if key.kind == KeyEventKind::Press {
+                        match key.code {
+                            KeyCode::Char('q') => return Ok(()),
+                            KeyCode::Char('c')
+                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                return Ok(());
+                            }
+                            KeyCode::Char('r') => {
+                                last_tick = Instant::now();
+                                self.tick();
+                            }
+                            KeyCode::Char('t') => {
+                                self.theme = ui::theme_next(self.theme.name);
+                                self.config.theme = Some(self.theme.name.to_string());
+                                config::save(&self.config);
+                            }
+                            KeyCode::Char('?') => self.help = !self.help,
+                            KeyCode::Esc => self.help = false,
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                self.selected = self.selected.saturating_sub(1);
+                            }
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                if self.selected + 1 < self.sessions.len() {
+                                    self.selected += 1;
+                                }
+                            }
+                            KeyCode::Enter => {
+                                if !self.sessions.is_empty() {
+                                    self.expanded = !self.expanded;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if Instant::now() - last_tick >= Duration::from_secs_f64(self.interval) {
+                last_tick = Instant::now();
+                self.tick();
+            }
+            terminal.draw(|frame| {
+                let data = self.ui_data();
+                ui::render(frame, &data);
+            })?;
+        }
+    }
+}
+
+fn main() {
+    let opts = match parse_options(std::env::args().skip(1).collect()) {
+        Ok(opts) => opts,
+        Err(e) => {
+            eprintln!("splash-btop: {e}");
+            std::process::exit(2);
+        }
+    };
+    if opts.help {
+        print!("{USAGE}");
+        return;
+    }
+    if opts.version {
+        println!("splash-btop {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
+    let mut app = App::new(opts);
+    if let Err(e) = app.run() {
+        term::teardown();
+        eprintln!("splash-btop: {e}");
+        std::process::exit(1);
+    }
+}
