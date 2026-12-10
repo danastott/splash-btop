@@ -541,10 +541,27 @@ fn render_server(frame: &mut Frame, data: &UiData, area: Rect) {
         return;
     };
     let w = area.width as usize;
-    let columns: usize = if w >= 104 { 3 } else { 2 };
-    let col_width = ((w.saturating_sub(8)) / columns).max(20);
+    let mut columns: usize = if w >= 104 { 3 } else { 2 };
+    let mut col_width = ((w.saturating_sub(8)) / columns).max(20);
 
     let throughput = throughput_lines(data, doc);
+    // The column grid only holds while no row's earlier column outgrows
+    // col_width: a long value would push the next column off its start.
+    // Widen the column when the widened grid still fits; otherwise drop
+    // to two columns, where the compact scheduler line takes over.
+    let widest = throughput
+        .iter()
+        .map(|s| s.iter().map(|sp| sp.width()).sum::<usize>())
+        .max()
+        .unwrap_or(0);
+    if columns == 3 && widest > col_width {
+        if 2 * (widest + 2) + col_width + 8 <= w {
+            col_width = widest + 2;
+        } else {
+            columns = 2;
+            col_width = ((w.saturating_sub(8)) / 2).max(20);
+        }
+    }
     let scheduler = scheduler_lines(data, doc, col_width);
     let memory = memory_lines(data, doc, col_width);
 
@@ -567,9 +584,7 @@ fn render_server(frame: &mut Frame, data: &UiData, area: Rect) {
                     .get(row)
                     .map(|s| s.iter().map(|sp| sp.width()).sum())
                     .unwrap_or(0);
-                spans.push(Span::raw(" ".repeat(
-                    col_width.saturating_sub(text_len).max(2),
-                )));
+                spans.push(Span::raw(" ".repeat(col_width.saturating_sub(text_len))));
             }
         }
         lines.push(Line::from(spans));
@@ -1831,5 +1846,53 @@ mod tests {
         }
         assert!(content.contains("264/s"), "decode value missing: {content:?}");
         assert!(content.contains("99%"), "cache value missing: {content:?}");
+    }
+
+    /// The server's column grid holds even when a throughput value runs
+    /// to the column edge: every scheduler label starts at the same
+    /// buffer column.
+    #[test]
+    fn test_server_columns_keep_grid() {
+        let doc = StatusDoc::parse(
+            br#"{"metrics":{"ttft_ms":{"p50":2.4,"p95":258000.0},"itl_ms":{"p50":7.7,"p95":21.7}},
+                 "scheduler":{"queued":0,"prefill":0,"decode":0,"waiting_resources":0},
+                 "http":{"requests":{"active":0,"capacity":32}}}"#,
+        )
+        .unwrap();
+        let mut snap = Snapshot::default();
+        snap.status = Some(doc);
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            selected: 0,
+            expanded: false,
+            help: false,
+            attempts: &[],
+            history: vec![],
+            history_tab: 0,
+            focus: 0,
+        };
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(113, 12)).unwrap();
+        term.draw(|frame| render_server(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let row = |y: u16| -> String {
+            (0..113).map(|x| buffer[(x, y)].symbol()).collect()
+        };
+        let start = |word: &str| -> Option<usize> {
+            (0..12u16).find_map(|y| row(y).find(word).map(move |x| x))
+        };
+        let queued = start("queued").expect("queued row");
+        let waiting = start("waiting").expect("waiting row");
+        let http = start("http").expect("http row");
+        let conn = start("conn").expect("conn row");
+        assert_eq!(
+            (waiting, http, conn),
+            (queued, queued, queued),
+            "scheduler labels share one column start"
+        );
     }
 }
