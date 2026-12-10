@@ -214,3 +214,29 @@ impl Snapshot {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// --json pins the contract scripts read: server identity and the
+    /// system readings.
+    #[test]
+    fn test_snapshot_json_contract() {
+        let snap = Snapshot {
+            port: Some(8000),
+            usage: Usage {
+                cpu: Some(0.5),
+                gpu: None,
+                memory_used: Some(1024),
+                memory_total: Some(2048),
+            },
+            ..Default::default()
+        };
+        let v = snap.to_json("0.1.5");
+        assert_eq!(v["server"]["port"], 8000);
+        assert_eq!(v["system"]["cpu"], 0.5);
+        assert_eq!(v["system"]["memory_used_bytes"], 1024);
+        assert_eq!(v["system"]["memory"], 0.5);
+    }
+}

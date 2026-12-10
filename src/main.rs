@@ -553,3 +553,38 @@ fn main() {
         std::process::exit(1);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Flags parse into the options the run loop consumes.
+    #[test]
+    fn test_parse_options_flags() {
+        let opts = parse_options(vec![
+            "--port".into(),
+            "8090".into(),
+            "--interval".into(),
+            "0.5".into(),
+            "--once".into(),
+            "--json".into(),
+            "--theme".into(),
+            "dracula".into(),
+        ])
+        .unwrap();
+        assert_eq!(opts.port, Some(8090));
+        assert_eq!(opts.interval, Some(0.5));
+        assert!(opts.once && opts.json);
+        assert_eq!(opts.theme.as_deref(), Some("dracula"));
+    }
+
+    /// Bad flags fail with a message, never a panic or a wrong run.
+    #[test]
+    fn test_parse_options_rejects_bad() {
+        assert!(parse_options(vec!["--port".into(), "0".into()]).is_err());
+        assert!(parse_options(vec!["--port".into(), "x".into()]).is_err());
+        assert!(parse_options(vec!["--interval".into(), "0.01".into()]).is_err());
+        assert!(parse_options(vec!["--nope".into()]).is_err());
+        assert!(parse_options(vec!["--port".into()]).is_err());
+    }
+}

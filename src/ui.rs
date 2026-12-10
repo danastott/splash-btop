@@ -1414,4 +1414,40 @@ mod tests {
             "the selected tab is bracketed: {content:?}"
         );
     }
+
+    /// The SYSTEM panel is a 2-row × 3-col table of current values.
+    #[test]
+    fn test_system_table_renders_cells() {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 2))
+            .unwrap();
+        let snap = Snapshot::default();
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            selected: 0,
+            expanded: false,
+            help: false,
+            attempts: &[],
+            history: vec![
+                SeriesView { label: "DECODE", kind: SeriesKind::Speed, values: vec![Some(264.0)] },
+                SeriesView { label: "PREFILL", kind: SeriesKind::Speed, values: vec![Some(1088.0)] },
+                SeriesView { label: "CPU", kind: SeriesKind::Load, values: vec![Some(0.04)] },
+                SeriesView { label: "GPU", kind: SeriesKind::Load, values: vec![Some(0.12)] },
+                SeriesView { label: "RAM", kind: SeriesKind::Load, values: vec![Some(0.89)] },
+                SeriesView { label: "CACHE", kind: SeriesKind::Hit, values: vec![Some(0.99)] },
+            ],
+            history_tab: 0,
+        };
+        term.draw(|frame| render_system(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let content: String = buffer.content.iter().map(|c| c.symbol()).collect();
+        for label in ["DECODE", "PREFILL", "CPU", "GPU", "RAM", "CACHE"] {
+            assert!(content.contains(label), "{label} cell missing: {content:?}");
+        }
+        assert!(content.contains("264/s"), "decode value missing: {content:?}");
+        assert!(content.contains("99%"), "cache value missing: {content:?}");
+    }
 }
