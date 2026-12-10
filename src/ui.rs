@@ -798,13 +798,41 @@ fn render_sessions(frame: &mut Frame, data: &UiData, area: Rect) {
         return;
     }
 
-    let header = Row::new(vec![
-        Cell::from("HARNESS"),
-        Cell::from("PID"),
-        Cell::from("UP"),
-        Cell::from("CONNECTION"),
-        Cell::from("DIRECTORY"),
-    ])
+    let w = area.width as usize;
+    // Column tiers keep CPU/MEM/CONNECTION; UP and PID drop first, then
+    // DIRECTORY (the review's narrow-width priorities).
+    let cols: Vec<(&str, Constraint)> = if w >= 104 {
+        vec![
+            ("HARNESS", Constraint::Length(12)),
+            ("CPU", Constraint::Length(6)),
+            ("MEM", Constraint::Length(8)),
+            ("CONNECTION", Constraint::Length(24)),
+            ("DIRECTORY", Constraint::Min(12)),
+            ("PID", Constraint::Length(8)),
+            ("UP", Constraint::Length(10)),
+        ]
+    } else if w >= 88 {
+        vec![
+            ("HARNESS", Constraint::Length(12)),
+            ("CPU", Constraint::Length(6)),
+            ("MEM", Constraint::Length(8)),
+            ("CONNECTION", Constraint::Length(24)),
+            ("DIRECTORY", Constraint::Min(10)),
+            ("PID", Constraint::Length(8)),
+        ]
+    } else {
+        vec![
+            ("HARNESS", Constraint::Length(12)),
+            ("CPU", Constraint::Length(5)),
+            ("MEM", Constraint::Length(7)),
+            ("CONNECTION", Constraint::Min(20)),
+        ]
+    };
+    let header = Row::new(
+        cols.iter()
+            .map(|(name, _)| Cell::from(*name))
+            .collect::<Vec<_>>(),
+    )
     .style(data.style(p.muted, false));
 
     let rows: Vec<Row> = sessions
@@ -839,25 +867,40 @@ fn render_sessions(frame: &mut Frame, data: &UiData, area: Rect) {
             } else {
                 data.style(Color::Reset, false)
             };
-            Row::new(vec![
+            let mut cells = vec![
                 Cell::from(s.harness.name).style(name_style),
-                Cell::from(format!("pid {}", s.pid)),
-                Cell::from(elapsed),
-                Cell::from(connection).style(connection_style),
-                Cell::from(directory),
-            ])
+                Cell::from(
+                    s.cpu
+                        .map(|c| formatters::pct(Some(c), 0))
+                        .unwrap_or_else(|| "—".to_string()),
+                )
+                .style(data.style(p.muted, false)),
+                Cell::from(
+                    s.mem
+                        .map(|m| formatters::bytes(Some(m as f64)))
+                        .unwrap_or_else(|| "—".to_string()),
+                )
+                .style(data.style(p.muted, false)),
+            ];
+            if cols.len() >= 4 {
+                cells.push(Cell::from(connection).style(connection_style));
+            }
+            if cols.len() >= 5 {
+                cells.push(Cell::from(directory));
+            }
+            if cols.len() >= 6 {
+                cells.push(Cell::from(format!("{}", s.pid)));
+            }
+            if cols.len() >= 7 {
+                cells.push(Cell::from(elapsed));
+            }
+            Row::new(cells)
         })
         .collect();
 
     let table = Table::new(
         rows,
-        [
-            Constraint::Length(12),
-            Constraint::Length(11),
-            Constraint::Length(11),
-            Constraint::Length(22),
-            Constraint::Min(10),
-        ],
+        cols.iter().map(|(_, c)| *c).collect::<Vec<Constraint>>(),
     )
     .header(header)
     .row_highlight_style(if data.color {

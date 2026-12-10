@@ -267,22 +267,24 @@ impl App {
             }
         }
 
-        // 2. Harness configuration states, then coding-agent sessions.
+        // 2. Host load first: the session scan reads per-process CPU and
+        // memory from this tick's refresh.
+        self.usage = self.sysmon.sample();
+
+        // 3. Harness configuration states, then coding-agent sessions.
         self.harness_states = self
             .server
             .as_ref()
             .map(|s| harness::all_states(&harness::HarnessTarget { port: s.port }, None))
             .unwrap_or_default();
         self.sessions = processes::scan(
+            &self.sysmon,
             self.server.as_ref().map(|s| s.port),
             self.server.as_ref().and_then(|s| s.doc.served_model()),
         );
 
-        // 3. The server log, when one exists.
+        // 4. The server log, when one exists.
         self.logtail.poll();
-
-        // 4. Host load, and the history samples.
-        self.usage = self.sysmon.sample();
         let doc = self.server.as_ref().map(|s| &s.doc);
         let decoding_now = doc.and_then(|d| d.decoding()).unwrap_or(0) > 0;
         let prefilling_now = doc.and_then(|d| d.prefilling()).unwrap_or(0) > 0;

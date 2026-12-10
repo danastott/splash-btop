@@ -36,6 +36,8 @@ impl SysMon {
     pub fn sample(&mut self) -> Usage {
         self.system.refresh_cpu_usage();
         self.system.refresh_memory();
+        self.system
+            .refresh_processes(sysinfo::ProcessesToUpdate::All, true);
         // sysinfo's cpu_usage() is a 0...100 percentage per CPU; Usage
         // carries a 0...1 fraction.
         let cpu = if self.first {
@@ -67,6 +69,13 @@ impl SysMon {
             memory_used: Some(self.system.used_memory()),
             memory_total: Some(self.system.total_memory()),
         }
+    }
+
+    /// CPU% and resident bytes of one pid, from the process list
+    /// refreshed with this tick's sample.
+    pub fn proc_usage(&self, pid: i64) -> Option<(f64, u64)> {
+        let proc = self.system.process(sysinfo::Pid::from_u32(pid as u32))?;
+        Some((proc.cpu_usage() as f64, proc.memory()))
     }
 }
 
@@ -325,5 +334,17 @@ mod tests {
         }
         let v = u.gpu.expect("a discovered GPU node must report a fraction");
         assert!((0.0..=1.0).contains(&v), "gpu fraction out of range: {v}");
+    }
+
+    /// The process list resolves a live pid (this test's own process).
+    #[test]
+    fn test_proc_usage_live_pid() {
+        let mut m = SysMon::new();
+        m.sample();
+        let (cpu, mem) = m
+            .proc_usage(std::process::id() as i64)
+            .expect("this process is in the list");
+        assert!(mem > 0);
+        assert!(cpu >= 0.0);
     }
 }

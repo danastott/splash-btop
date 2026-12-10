@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::procutil;
+use crate::sysmon::SysMon;
 
 /// A coding harness that can be pointed at a splash server. The catalog is
 /// splashmenubar's AIHarnesses.all: the binaries splash's launchers and the
@@ -66,6 +67,9 @@ pub struct Session {
     pub port: Option<u16>,
     pub cwd: Option<String>,
     pub branch: Option<String>,
+    /// CPU% and resident bytes from the tick's process refresh.
+    pub cpu: Option<f64>,
+    pub mem: Option<u64>,
 }
 
 impl Session {
@@ -209,7 +213,11 @@ fn scan_provider_name(text: &str, target_port: Option<u16>) -> Option<(String, O
 
 /// Scans for running harness processes and marks the ones whose command
 /// line or environment points at a splash server.
-pub fn scan(target_port: Option<u16>, target_model: Option<&str>) -> Vec<Session> {
+pub fn scan(
+    sys: &SysMon,
+    target_port: Option<u16>,
+    target_model: Option<&str>,
+) -> Vec<Session> {
     let Some(ps) = procutil::capture(
         "/bin/ps",
         &["-axo", "pid=,ppid=,etime=,command="],
@@ -291,6 +299,8 @@ pub fn scan(target_port: Option<u16>, target_model: Option<&str>) -> Vec<Session
                 port: marker.and_then(|(_, p)| p),
                 cwd: None,
                 branch: None,
+                cpu: None,
+                mem: None,
             }
         })
         .collect();
@@ -302,6 +312,10 @@ pub fn scan(target_port: Option<u16>, target_model: Option<&str>) -> Vec<Session
         if let Some(cwd) = cwd_map.get(&session.pid) {
             session.branch = git_branch(session.pid, cwd);
             session.cwd = Some(cwd.clone());
+        }
+        if let Some((cpu, mem)) = sys.proc_usage(session.pid) {
+            session.cpu = Some(cpu);
+            session.mem = Some(mem);
         }
     }
 
