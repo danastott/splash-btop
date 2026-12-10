@@ -26,6 +26,12 @@ the system sampler) and inspired by abtop's sessions monitor.
 ## Install
 
 ```bash
+brew install danastott/tap/splash-btop   # the tap tracks the releases
+```
+
+Or from source:
+
+```bash
 cargo install --path .       # → ~/.cargo/bin/splash-btop
 # or, anywhere on your PATH:
 cargo build --release && cp target/release/splash-btop /usr/local/bin/
@@ -53,6 +59,7 @@ splash-btop --no-color
 | `↑` / `↓` | select a session |
 | `enter` | expand the selected session's command line |
 | `t` | cycle theme (saved to the config) |
+| `Tab` / `Shift-Tab` | pick which history graph the bars show |
 | `?` / `Esc` | help |
 
 ### Panels
