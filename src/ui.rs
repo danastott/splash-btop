@@ -1199,7 +1199,13 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
         };
         for row in 0..height.min(bar_h) {
             let frac = (row + 1) as f64 / bar_h as f64;
-            let style = data.style(data.level_color(frac), false);
+            // Higher tok/s or hit rate is better: invert the
+            // thermometer so fast bars end green and slow ones red.
+            let quality = match series.kind {
+                SeriesKind::Speed | SeriesKind::Hit => 1.0 - frac,
+                SeriesKind::Load => frac,
+            };
+            let style = data.style(data.level_color(quality), false);
             let pos = (area.x + x as u16, area.y + area.height - 1 - row as u16);
             let mut cell = ratatui::buffer::Cell::new("█");
             cell.set_style(style);
