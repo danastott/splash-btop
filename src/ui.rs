@@ -554,7 +554,7 @@ fn render_server(frame: &mut Frame, data: &UiData, area: Rect) {
         .map(|s| s.iter().map(|sp| sp.width()).sum::<usize>())
         .max()
         .unwrap_or(0);
-    if columns == 3 && widest > col_width {
+    if columns == 3 && widest + 2 > col_width {
         if 2 * (widest + 2) + col_width + 8 <= w {
             col_width = widest + 2;
         } else {
@@ -1875,15 +1875,20 @@ mod tests {
             focus: 0,
         };
         let mut term =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(113, 12)).unwrap();
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 12)).unwrap();
         term.draw(|frame| render_server(frame, &data, frame.area()))
             .unwrap();
         let buffer = term.backend().buffer().clone();
         let row = |y: u16| -> String {
-            (0..113).map(|x| buffer[(x, y)].symbol()).collect()
+            (0..120).map(|x| buffer[(x, y)].symbol()).collect()
         };
+        // Byte offsets lie when a row carries a multi-byte glyph (the
+        // em-dash of a missing value): compare character columns.
         let start = |word: &str| -> Option<usize> {
-            (0..12u16).find_map(|y| row(y).find(word).map(move |x| x))
+            (0..12u16).find_map(|y| {
+                let line = row(y);
+                line.find(word).map(|b| line[..b].chars().count())
+            })
         };
         let queued = start("queued").expect("queued row");
         let waiting = start("waiting").expect("waiting row");
