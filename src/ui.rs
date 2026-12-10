@@ -1450,4 +1450,149 @@ mod tests {
         assert!(content.contains("264/s"), "decode value missing: {content:?}");
         assert!(content.contains("99%"), "cache value missing: {content:?}");
     }
+
+    fn layout_fixture() -> Snapshot {
+        const FIXTURE: &str = r#"{
+          "schema_version": 8,
+          "ready": true,
+          "maximum_context_tokens": 1048576,
+          "memory_pressure": "normal",
+          "thermal_state": "nominal",
+          "instance": { "id": "abc", "pid": 93793, "model": "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", "host": "127.0.0.1", "port": 8000, "started_at": 1796842250.8 },
+          "scheduler": { "queued": 0, "prefilling": 1, "decoding": 2, "waiting_resources": 0 },
+          "admission": { "waiting": 2, "oldest_wait_ms": 412.0 },
+          "requests": { "submitted": 2854, "completed": 2819, "cancelled": 35, "timed_out": 0, "failed": 0 },
+          "http": { "requests": { "active": 3, "capacity": 64 }, "connections": { "active": 4, "capacity": 128 } },
+          "metrics": {
+            "prefill_tokens_per_second": 931.79, "decode_tokens_per_second": 295.17,
+            "ttft_ms": { "p50": 100.5, "p95": 200.5 }, "itl_ms": { "p50": 7.6, "p95": 21.6 },
+            "draft_acceptance_rate": 0.626,
+            "current_decode_batch": { "width": 3, "tokens_per_second": 266.4 },
+            "current_prefill_batch": { "width": 2, "tokens_per_second": 931.8 }
+          },
+          "memory_governor": { "charged_bytes": 40254171136, "limit_bytes": 54549532836, "system_pressure": "normal", "denied_reservations": 6038 },
+          "memory_actual": { "allocated_bytes": 29240165376, "peak_bytes": 52386381824 },
+          "cache": { "hit_rate": 0.9947, "token_hit_rate": 0.9258, "prompt_tokens": 7784609, "reused_tokens": 7206944 },
+          "disk": { "used_bytes": 34359312384, "limit_bytes": 34359738368, "writes_gated": "no", "volume_available_bytes": 132875550720 },
+          "kv": { "pages_allocated": 6656, "pages_active": 4200 },
+          "state": { "entries": 1406 },
+          "weights": { "released": false, "idle_release_seconds": 600 },
+          "vision": true,
+          "input_modalities": ["text", "image", "pdf"],
+          "active_requests": [
+            { "id": 2858, "phase": "decode", "priority": "normal", "prompt_tokens": 38, "prompt_processed": 38, "generated_tokens": 961, "max_new_tokens": 3000, "kv_mode": "resident", "age_ms": 3024.7 },
+            { "id": 2859, "phase": "prefill", "priority": "normal", "prompt_tokens": 12800, "prompt_processed": 6400, "generated_tokens": 0, "max_new_tokens": 2048, "kv_mode": "paged", "age_ms": 812.2 },
+            { "id": 2860, "phase": "decode", "priority": "high", "prompt_tokens": 512, "prompt_processed": 512, "generated_tokens": 120, "max_new_tokens": 1000, "kv_mode": "resident", "age_ms": 1200.0 }
+          ]
+        }"#;
+        let doc = StatusDoc::parse(FIXTURE.as_bytes()).unwrap();
+        let catalog = crate::processes::HARNESS_CATALOG;
+        let session = |id: &str, pid: i64, marker: Option<&str>, cwd: &str| crate::processes::Session {
+            harness: catalog.iter().find(|h| h.id == id).unwrap(),
+            pid,
+            ppid: 1,
+            elapsed: "01:23:45".to_string(),
+            command: format!("{id} --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"),
+            marker: marker.map(String::from),
+            port: marker.map(|_| 8000),
+            cwd: Some(cwd.to_string()),
+            branch: Some("main".to_string()),
+        };
+        let mut finished = Vec::new();
+        for i in 0..6 {
+            finished.push(LogRequest {
+                request_id: Some(2800 + i),
+                is_started: false,
+                clock: Some(format!("09:4{}:00", i)),
+                input: Some(1200 + i * 300),
+                cached: Some(1100),
+                deduplicated: None,
+                output: Some(300 + i * 50),
+                ttft_seconds: Some(1.2 + i as f64 * 0.1),
+                tokens_per_second: Some(290.0 + i as f64),
+                tokens_per_cycle: None,
+                retried: false,
+            });
+        }
+        Snapshot {
+            timestamp: "2026-12-10T12:00:00Z".into(),
+            port: Some(8000),
+            discovery_source: Some("serve record".into()),
+            server_pid: Some(93793),
+            status: Some(doc),
+            models: vec![],
+            fetch_error: None,
+            sessions: vec![
+                session("claude", 91001, Some("127.0.0.1:8000"), "/Users/dan/src/app"),
+                session("codex", 91002, Some("splash"), "/Users/dan/src/other"),
+                session("opencode", 91003, None, "/Users/dan/src/third"),
+                session("pi", 91004, Some("--provider splash"), "/Users/dan/projects/big"),
+            ],
+            harness_states: vec![
+                ("claude".into(), "Claude Code".into(), HarnessConfigState::Connected),
+                ("codex".into(), "Codex".into(), HarnessConfigState::Connected),
+                ("opencode".into(), "OpenCode".into(), HarnessConfigState::Elsewhere("http://127.0.0.1:8081/v1".into())),
+                ("pi".into(), "pi".into(), HarnessConfigState::NotConfigured),
+                ("hermes".into(), "Hermes".into(), HarnessConfigState::NotConfigured),
+                ("omp".into(), "omp".into(), HarnessConfigState::NotConfigured),
+                ("kilo".into(), "Kilo".into(), HarnessConfigState::NotConfigured),
+            ],
+            log_path: Some("/Users/dan/Library/Logs/Splash/server.log".into()),
+            log_finished: finished,
+            log_open: vec![],
+            log_events: vec![
+                crate::logtail::LogEvent { kind: "ready".into(), text: "Ready · Qwen4-35B-A3B · context 1M · http://127.0.0.1:8000".into(), clock: Some("09:40:00".into()) },
+                crate::logtail::LogEvent { kind: "thermal".into(), text: "thermal nominal → fair".into(), clock: Some("09:41:00".into()) },
+            ],
+            usage: crate::sysmon::Usage { cpu: Some(0.34), gpu: Some(0.72), memory_used: Some(40_000_000_000), memory_total: Some(68_719_476_736) },
+        }
+    }
+
+    fn layout_history() -> Vec<SeriesView> {
+        let series = |label: &'static str, kind: SeriesKind, base: f64, amp: f64| SeriesView {
+            label,
+            kind,
+            values: (0..120)
+                .map(|i| Some((base + amp * ((i as f64) * 0.3).sin()).max(0.0)))
+                .collect(),
+        };
+        vec![
+            series("DECODE", SeriesKind::Speed, 260.0, 40.0),
+            series("PREFILL", SeriesKind::Speed, 900.0, 120.0),
+            series("CPU", SeriesKind::Load, 0.34, 0.1),
+            series("GPU", SeriesKind::Load, 0.72, 0.1),
+            series("RAM", SeriesKind::Load, 0.58, 0.02),
+            series("CACHE", SeriesKind::Hit, 0.95, 0.03),
+        ]
+    }
+
+    #[test]
+    fn test_dump_layout() {
+        let snap = layout_fixture();
+        for (w, h) in [(160u16, 48u16), (120, 40), (100, 30), (80, 24), (70, 20)] {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            let data = UiData {
+                snap: &snap,
+                theme: &THEMES[0],
+                color: false,
+                interval: 1.0,
+                selected: 0,
+                expanded: false,
+                help: false,
+                attempts: &[],
+                history: layout_history(),
+                history_tab: 0,
+            };
+            term.draw(|frame| render(frame, &data)).unwrap();
+            let buffer = term.backend().buffer().clone();
+            println!("\n===== {w}x{h} =====");
+            for y in 0..h {
+                let mut line = String::new();
+                for x in 0..w {
+                    line.push_str(buffer[(x, y)].symbol());
+                }
+                println!("{}", line.trim_end());
+            }
+        }
+    }
 }
