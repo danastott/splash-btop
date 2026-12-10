@@ -7,7 +7,7 @@ on:
 
 jobs:
   test:
-    runs-on: macos-14 # Apple silicon, like the supported targets
+    runs-on: macos-latest # Apple silicon, like the supported targets
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -15,7 +15,7 @@ jobs:
 
   coverage:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
