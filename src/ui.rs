@@ -150,7 +150,8 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
     // Section heights. Widgets clip to their area anyway; these only drive
     // the keep/drop decision.
     let server_h = if data.snap.status.is_some() {
-        11
+        // Below 104 columns the scheduler stacks under throughput.
+        11 + usize::from(area.width < 104)
     } else if data.snap.fetch_error.is_some() {
         2
     } else {
@@ -173,7 +174,7 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
     let events_h = if data.snap.log_events.is_empty() {
         0
     } else {
-        2
+        1
     };
     let harness_h = harness_height(data, area.width as usize);
     let system_h = 2;
@@ -245,22 +246,29 @@ fn harness_height(data: &UiData, width: usize) -> usize {
     if data.snap.harness_states.is_empty() {
         return 0;
     }
-    let per: usize = data
-        .snap
-        .harness_states
-        .iter()
-        .map(|(_, name, state)| {
-            name.chars().count()
-                + 4
-                + match state {
-                    HarnessConfigState::Elsewhere(url) => url.chars().count().min(28),
-                    _ => 0,
+    // Mirror render_harness's wrap: two-space indent, three-space
+    // separators, wrap when the next entry plus separator would not fit.
+    let usable = width.saturating_sub(2).max(10);
+    let mut rows = 1usize;
+    let mut used = 2usize;
+    for (_, name, state) in &data.snap.harness_states {
+        let entry = name.chars().count()
+            + 2
+            + match state {
+                HarnessConfigState::Elsewhere(url) => {
+                    1
+                        + url.chars().take(24).count()
+                        + usize::from(url.chars().count() > 24)
                 }
-        })
-        .sum();
-    let usable = width.saturating_sub(6).max(10);
-    let rows = per.saturating_add(usable - 1) / usable;
-    1 + rows.min(3)
+                _ => 0,
+            };
+        if used + entry + 3 > usable && used > 2 {
+            rows += 1;
+            used = 2;
+        }
+        used += entry + 3;
+    }
+    1 + rows
 }
 
 // MARK: - Header
@@ -285,21 +293,11 @@ fn render_header(frame: &mut Frame, data: &UiData, area: Rect) {
                 format!(" · up {}", formatters::duration(doc.uptime_seconds())),
                 data.style(p.muted, false),
             ));
-            if let Some(schema) = doc.schema_version() {
-                line1.push_span(Span::styled(
-                    format!(" · schema {schema}"),
-                    data.style(p.muted, false),
-                ));
-            }
         }
     } else {
         line1.push_span(Span::styled("· no server", data.style(p.crit, true)));
     }
-    let right = format!(
-        "{} · {}s",
-        p.name,
-        formatters::fixed(Some(data.interval), 1)
-    );
+    let right = p.name.to_string();
     let used: usize = line1.iter().map(|s| s.width()).sum();
     let right_width: usize = right.chars().count();
     if (area.width as usize) > used + right_width + 1 {
@@ -321,15 +319,14 @@ fn render_header(frame: &mut Frame, data: &UiData, area: Rect) {
                 data.style(p.muted, false),
             ));
         }
-        if doc.vision() == Some(true) {
-            line2.push_span(Span::styled(" · vision", data.style(p.muted, false)));
-        }
         let modalities = doc.input_modalities();
         if !modalities.is_empty() {
             line2.push_span(Span::styled(
                 format!(" · {}", modalities.join("+")),
                 data.style(p.muted, false),
             ));
+        } else if doc.vision() == Some(true) {
+            line2.push_span(Span::styled(" · vision", data.style(p.muted, false)));
         }
         line2.push_span(Span::raw("    "));
         let ready = doc.ready() == Some(true);
@@ -377,6 +374,21 @@ fn render_header(frame: &mut Frame, data: &UiData, area: Rect) {
     frame.render_widget(Paragraph::new(vec![line1, line2]), area);
 }
 
+/// The mid-band color: orange between the healthy and the unhealthy.
+const ORANGE: Color = Color::Rgb(0xE8, 0x8A, 0x2A);
+
+/// Decode/prefill health color: 50+ tok/s green, 20+ orange, under 20
+/// red — an absolute reading, not window-relative.
+fn speed_color(p: &Palette, v: f64) -> Color {
+    if v >= 50.0 {
+        p.ok
+    } else if v >= 20.0 {
+        ORANGE
+    } else {
+        p.crit
+    }
+}
+
 // MARK: - Server block (throughput / scheduler / memory, cache & disk)
 
 fn render_server(frame: &mut Frame, data: &UiData, area: Rect) {
@@ -391,8 +403,8 @@ fn render_server(frame: &mut Frame, data: &UiData, area: Rect) {
         return;
     };
     let w = area.width as usize;
-    let col_width = ((w.saturating_sub(6)) / 3).max(26);
-    let columns: usize = if w >= 96 { 3 } else { 2 };
+    let columns: usize = if w >= 104 { 3 } else { 2 };
+    let col_width = ((w.saturating_sub(8)) / columns).max(20);
 
     let throughput = throughput_lines(data, doc);
     let scheduler = scheduler_lines(data, doc, col_width);
@@ -424,6 +436,11 @@ fn render_server(frame: &mut Frame, data: &UiData, area: Rect) {
         }
         lines.push(Line::from(spans));
     }
+    if columns == 2 {
+        if let Some(line) = compact_scheduler_line(data, doc) {
+            lines.push(line);
+        }
+    }
     lines.push(Line::raw(""));
     if let Some(cache) = cache_line(data, doc, w) {
         lines.push(cache);
@@ -431,9 +448,38 @@ fn render_server(frame: &mut Frame, data: &UiData, area: Rect) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+/// One-line scheduler summary for widths too narrow for the column.
+fn compact_scheduler_line(data: &UiData, doc: &StatusDoc) -> Option<Line<'static>> {
+    let p = data.theme;
+    let q = doc.queued()?;
+    let mut parts = vec![
+        format!("q{q}"),
+        format!("pre{}", doc.prefilling()?),
+        format!("dec{}", doc.decoding()?),
+    ];
+    if let Some(w) = doc.waiting_resources() {
+        parts.push(format!("wait{w}"));
+    }
+    if let Some(a) = doc.admission_waiting() {
+        let oldest = doc
+            .admission_oldest_wait_ms()
+            .map(|ms| format!(" ({})", formatters::ms(Some(ms))))
+            .unwrap_or_default();
+        parts.push(format!("adm{a}{oldest}"));
+    }
+    let mut spans = vec![Span::styled("sched  ", data.style(p.label, true))];
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw(" · "));
+        }
+        spans.push(Span::raw(part.clone()));
+    }
+    Some(Line::from(spans))
+}
+
 fn kv_spans<'a>(data: &UiData, key: &str, value: &str, value_style: Style) -> Vec<Span<'a>> {
     vec![
-        Span::styled(format!("{key:<9}"), data.style(data.theme.muted, false)),
+        Span::styled(format!("{key:<12}"), data.style(data.theme.muted, false)),
         Span::styled(value.to_string(), value_style),
     ]
 }
@@ -814,11 +860,13 @@ fn render_sessions(frame: &mut Frame, data: &UiData, area: Rect) {
         ],
     )
     .header(header)
-    .row_highlight_style(
+    .row_highlight_style(if data.color {
         Style::default()
             .bg(p.selected_bg)
-            .add_modifier(Modifier::BOLD),
-    );
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().add_modifier(Modifier::REVERSED)
+    });
     let mut state =
         TableState::default().with_selected(Some(data.selected.min(sessions.len() - 1)));
     frame.render_stateful_widget(table, table_area, &mut state);
@@ -1087,23 +1135,26 @@ fn render_system(frame: &mut Frame, data: &UiData, area: Rect) {
             let (text, color, frac) = match (s.kind, cur) {
                 (SeriesKind::Speed, Some(v)) => {
                     let pk = peak(s.label);
-                    let color = if s.label == "DECODE" {
-                        p.accent
-                    } else {
-                        p.ok
-                    };
                     (
                         format!("{}/s", formatters::int(Some(v))),
-                        color,
+                        speed_color(p, v),
                         if pk > 0.0 { Some(v / pk) } else { None },
                     )
                 }
                 (SeriesKind::Load, Some(v)) => {
                     (formatters::percent(Some(v)), data.level_color(v), Some(v))
                 }
-                (SeriesKind::Hit, Some(v)) => {
-                    (formatters::percent(Some(v)), p.ok, Some(v))
-                }
+                (SeriesKind::Hit, Some(v)) => (
+                    formatters::percent(Some(v)),
+                    if v >= 0.9 {
+                        p.ok
+                    } else if v >= 0.5 {
+                        ORANGE
+                    } else {
+                        p.crit
+                    },
+                    Some(v),
+                ),
                 (_, _) => ("—".to_string(), p.muted, None),
             };
             spans.push(Span::styled(
@@ -1148,13 +1199,31 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
             },
         ));
     }
+    let win_secs = data.history[sel].values.len() as f64 * data.interval;
+    let win = if win_secs >= 60.0 {
+        format!("{}m", (win_secs / 60.0) as u64)
+    } else {
+        format!("{}s", win_secs as u64)
+    };
     if let Some(v) = data.history[sel].values.last().copied().flatten() {
         let now = match data.history[sel].kind {
             SeriesKind::Speed => format!("{} tok/s", formatters::int(Some(v))),
             _ => formatters::percent(Some(v)),
         };
+        let peak = match data.history[sel].kind {
+            SeriesKind::Speed => {
+                let pk = data
+                    .history[sel]
+                    .values
+                    .iter()
+                    .filter_map(|v| *v)
+                    .fold(0.0f64, f64::max);
+                format!(" · peak {}/s", formatters::int(Some(pk)))
+            }
+            _ => String::new(),
+        };
         head.push(Span::styled(
-            format!("  · now {now}"),
+            format!("  · now {now}{peak} · {win}"),
             data.style(p.muted, false),
         ));
     }
@@ -1166,8 +1235,11 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
     let bar_h = (area.height - 1) as usize;
     let series = &data.history[sel];
     let cols = area.width as usize;
-    let values: Vec<Option<f64>> =
+    let sampled: Vec<Option<f64>> =
         series.values.iter().rev().take(cols).rev().cloned().collect();
+    // The right edge is "now": pad the left so short history hugs it.
+    let mut values: Vec<Option<f64>> = vec![None; cols.saturating_sub(sampled.len())];
+    values.extend(sampled);
     let (lo, hi) = match series.kind {
         SeriesKind::Load | SeriesKind::Hit => (0.0, 1.0),
         // Speed autoscales to the window's own range: a steady decode
@@ -1197,15 +1269,21 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
         } else {
             (((v - lo) / span) * bar_h as f64).round() as usize
         };
+        let color = match series.kind {
+            SeriesKind::Speed => speed_color(p, *v),
+            SeriesKind::Hit => {
+                if *v >= 0.9 {
+                    p.ok
+                } else if *v >= 0.5 {
+                    ORANGE
+                } else {
+                    p.crit
+                }
+            }
+            SeriesKind::Load => data.level_color(*v),
+        };
+        let style = data.style(color, false);
         for row in 0..height.min(bar_h) {
-            let frac = (row + 1) as f64 / bar_h as f64;
-            // Higher tok/s or hit rate is better: invert the
-            // thermometer so fast bars end green and slow ones red.
-            let quality = match series.kind {
-                SeriesKind::Speed | SeriesKind::Hit => 1.0 - frac,
-                SeriesKind::Load => frac,
-            };
-            let style = data.style(data.level_color(quality), false);
             let pos = (area.x + x as u16, area.y + area.height - 1 - row as u16);
             let mut cell = ratatui::buffer::Cell::new("█");
             cell.set_style(style);
@@ -1229,18 +1307,22 @@ fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
         spans.push(Span::styled(key, data.style(p.accent, true)));
         spans.push(Span::styled(format!(" {action}   "), data.style(p.muted, false)));
     }
-    if data.snap.port.is_some() {
+    if data.snap.port.is_some() || data.snap.fetch_error.is_some() {
         let mut right = format!("{}s", formatters::fixed(Some(data.interval), 1));
         if let Some(source) = &data.snap.discovery_source {
             right.push_str(&format!(" · {source}"));
         }
-        if let Some(pid) = data.snap.server_pid {
-            right.push_str(&format!(" · pid {pid}"));
+        if data.snap.fetch_error.is_some() {
+            right.push_str(" · offline");
+        } else if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(&data.snap.timestamp) {
+            let secs = (chrono::Utc::now() - ts.with_timezone(&chrono::Utc)).num_milliseconds()
+                as f64
+                / 1000.0;
+            right.push_str(&format!(" · updated {:.1}s ago", secs));
         }
         let used: usize = spans.iter().map(|s| s.width()).sum();
         let right_width: usize = right.chars().count();
-        let gap = (area.width as usize)
-            .saturating_sub(used + right_width + 1);
+        let gap = (area.width as usize).saturating_sub(used + right_width + 1);
         if gap >= 1 {
             spans.push(Span::raw(" ".repeat(gap)));
             spans.push(Span::styled(right, data.style(p.muted, false)));

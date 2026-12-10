@@ -5,7 +5,7 @@
 /// Grouped integer from a JSON number; "—" when missing.
 pub fn int(v: Option<f64>) -> String {
     match v {
-        Some(v) => grouped(&format!("{:.0}", v.trunc())),
+        Some(v) => grouped(&format!("{:.0}", v.round())),
         None => "—".to_string(),
     }
 }
