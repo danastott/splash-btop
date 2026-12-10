@@ -387,6 +387,9 @@ impl App {
     fn event_loop(&mut self) -> std::io::Result<()> {
         let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
         let mut last_tick = Instant::now() - Duration::from_secs(10); // tick immediately
+        // Draw only when something changed: a tick, a state-changing key,
+        // or a resize. Idle polls must not cycle the cursor.
+        let mut needs_draw = true;
         loop {
             if QUIT.load(Ordering::Relaxed) {
                 return Ok(());
@@ -395,8 +398,8 @@ impl App {
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(100));
             if event::poll(timeout)? {
-                if let Event::Key(key) = event::read()? {
-                    if key.kind == KeyEventKind::Press {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
                         match key.code {
                             KeyCode::Char('q') => return Ok(()),
                             KeyCode::Char('c')
@@ -407,40 +410,61 @@ impl App {
                             KeyCode::Char('r') => {
                                 last_tick = Instant::now();
                                 self.tick();
+                                needs_draw = true;
                             }
                             KeyCode::Char('t') => {
                                 self.theme = ui::theme_next(self.theme.name);
                                 self.config.theme = Some(self.theme.name.to_string());
                                 config::save(&self.config);
+                                needs_draw = true;
                             }
-                            KeyCode::Char('?') => self.help = !self.help,
-                            KeyCode::Esc => self.help = false,
+                            KeyCode::Char('?') => {
+                                self.help = !self.help;
+                                needs_draw = true;
+                            }
+                            KeyCode::Esc => {
+                                if self.help {
+                                    self.help = false;
+                                    needs_draw = true;
+                                }
+                            }
                             KeyCode::Up | KeyCode::Char('k') => {
-                                self.selected = self.selected.saturating_sub(1);
+                                if self.selected > 0 {
+                                    self.selected -= 1;
+                                    needs_draw = true;
+                                }
                             }
                             KeyCode::Down | KeyCode::Char('j') => {
                                 if self.selected + 1 < self.sessions.len() {
                                     self.selected += 1;
+                                    needs_draw = true;
                                 }
                             }
                             KeyCode::Enter => {
                                 if !self.sessions.is_empty() {
                                     self.expanded = !self.expanded;
+                                    needs_draw = true;
                                 }
                             }
                             _ => {}
                         }
                     }
+                    Event::Resize(_, _) => needs_draw = true,
+                    _ => {}
                 }
             }
             if Instant::now() - last_tick >= Duration::from_secs_f64(self.interval) {
                 last_tick = Instant::now();
                 self.tick();
+                needs_draw = true;
             }
-            terminal.draw(|frame| {
-                let data = self.ui_data();
-                ui::render(frame, &data);
-            })?;
+            if needs_draw {
+                terminal.draw(|frame| {
+                    let data = self.ui_data();
+                    ui::render(frame, &data);
+                })?;
+                needs_draw = false;
+            }
         }
     }
 }
