@@ -59,7 +59,7 @@ splash-btop --no-color
 
 - **Header** — server, port, pid, uptime; the served model, context,
   modalities, ready/thermal/pressure state.
-- **Throughput** — prefill and decode tok/s with sparklines, current
+- **Throughput** — prefill and decode tok/s, current
   batch speed, TTFT and ITL percentiles, DFlash2 draft acceptance.
 - **Scheduler** — queued/prefilling/decoding, admission waits, HTTP and
   connection load, the concurrent-request limit.
@@ -79,6 +79,10 @@ splash-btop --no-color
   points: ● this server, ○ elsewhere, – not configured, ! unreadable.
 - **System** — CPU and memory as Activity Monitor counts them, and the
   GPU device (Metal memory comes from `/status`).
+- **History** — one sparkline per metric over the last two minutes:
+  decode and prefill tok/s, cache hit rate, GPU and CPU utilization
+  (the driver's PerformanceStatistics — the figure Activity Monitor's
+  GPU history uses, read without privileges), and memory as RAM %.
 
 ### Discovery
 

@@ -37,6 +37,7 @@ use crate::logtail::RequestLog;
 use crate::processes::Session;
 use crate::snapshot::Snapshot;
 use crate::sysmon::{SysMon, Usage};
+use crate::ui::{SeriesKind, SeriesView};
 use crate::ui::UiData;
 
 static QUIT: AtomicBool = AtomicBool::new(false);
@@ -284,6 +285,10 @@ impl App {
         self.history.push(Sample {
             decode_tps: doc.and_then(|d| d.decode_tps()),
             prefill_tps: doc.and_then(|d| d.prefill_tps()),
+            cache_hit: doc.and_then(|d| d.cache_block_hit_rate()),
+            gpu: self.usage.gpu,
+            cpu: self.usage.cpu,
+            ram: self.usage.ram(),
         });
 
         // 5. The snapshot the TUI and --json render from.
@@ -319,8 +324,38 @@ impl App {
             expanded: self.expanded,
             help: self.help,
             attempts: &self.last_attempts,
-            history_decode: self.history.values(|s| s.decode_tps),
-            history_prefill: self.history.values(|s| s.prefill_tps),
+            history: vec![
+                SeriesView {
+                    label: "DECODE",
+                    kind: SeriesKind::Speed,
+                    values: self.history.values(|s| s.decode_tps),
+                },
+                SeriesView {
+                    label: "PREFILL",
+                    kind: SeriesKind::Speed,
+                    values: self.history.values(|s| s.prefill_tps),
+                },
+                SeriesView {
+                    label: "CACHE",
+                    kind: SeriesKind::Hit,
+                    values: self.history.values(|s| s.cache_hit),
+                },
+                SeriesView {
+                    label: "GPU",
+                    kind: SeriesKind::Load,
+                    values: self.history.values(|s| s.gpu),
+                },
+                SeriesView {
+                    label: "CPU",
+                    kind: SeriesKind::Load,
+                    values: self.history.values(|s| s.cpu),
+                },
+                SeriesView {
+                    label: "RAM",
+                    kind: SeriesKind::Load,
+                    values: self.history.values(|s| s.ram),
+                },
+            ],
         }
     }
 

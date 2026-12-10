@@ -82,8 +82,24 @@ pub struct UiData<'a> {
     pub expanded: bool,
     pub help: bool,
     pub attempts: &'a [Attempt],
-    pub history_decode: Vec<Option<f64>>,
-    pub history_prefill: Vec<Option<f64>>,
+    pub history: Vec<SeriesView>,
+}
+
+/// One sparkline series in the HISTORY panel.
+#[derive(Clone, Copy)]
+pub enum SeriesKind {
+    /// Tokens per second.
+    Speed,
+    /// A 0...1 load fraction — gauge-colored (green→yellow→red).
+    Load,
+    /// A 0...1 hit rate — higher is better, so never colored as load.
+    Hit,
+}
+
+pub struct SeriesView {
+    pub label: &'static str,
+    pub kind: SeriesKind,
+    pub values: Vec<Option<f64>>,
 }
 
 impl UiData<'_> {
@@ -160,6 +176,7 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
     };
     let harness_h = harness_height(data, area.width as usize);
     let system_h = 2;
+    let history_h = 7;
     let sessions_wanted = data.snap.sessions.len().min(12) + 2
         + if data.expanded && !data.snap.sessions.is_empty() {
             1
@@ -179,6 +196,7 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         Section { sticky: 60, display: 3, height: events_h },
         Section { sticky: 55, display: 4, height: harness_h },
         Section { sticky: 50, display: 5, height: system_h },
+        Section { sticky: 48, display: 6, height: history_h },
     ];
     sections.retain(|s| s.height > 0);
 
@@ -215,6 +233,7 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
             3 => render_events(frame, data, section_area),
             4 => render_harness(frame, data, section_area),
             5 => render_system(frame, data, section_area),
+            6 => render_history(frame, data, section_area),
             _ => {}
         }
     }
@@ -374,7 +393,7 @@ fn render_server(frame: &mut Frame, data: &UiData, area: Rect) {
     let col_width = ((w.saturating_sub(6)) / 3).max(26);
     let columns: usize = if w >= 96 { 3 } else { 2 };
 
-    let throughput = throughput_lines(data, doc, col_width);
+    let throughput = throughput_lines(data, doc);
     let scheduler = scheduler_lines(data, doc, col_width);
     let memory = memory_lines(data, doc, col_width);
 
@@ -418,39 +437,23 @@ fn kv_spans<'a>(data: &UiData, key: &str, value: &str, value_style: Style) -> Ve
     ]
 }
 
-fn throughput_lines<'a>(data: &UiData, doc: &StatusDoc, width: usize) -> Vec<Vec<Span<'a>>> {
+fn throughput_lines<'a>(data: &UiData, doc: &StatusDoc) -> Vec<Vec<Span<'a>>> {
     let p = data.theme;
-    let spark_width = width.saturating_sub(20).clamp(6, 12);
     let mut out: Vec<Vec<Span>> = Vec::new();
     out.push(vec![Span::styled("THROUGHPUT", data.style(p.label, true))]);
 
-    let mut prefill = kv_spans(
+    out.push(kv_spans(
         data,
         "prefill",
         &format!("{} tok/s", formatters::int(doc.prefill_tps())),
         data.style(p.ok, false),
-    );
-    if data.history_prefill.len() > 1 {
-        prefill.push(Span::styled(
-            format!(" {}", formatters::sparkline(&data.history_prefill, spark_width)),
-            data.style(p.muted, false),
-        ));
-    }
-    out.push(prefill);
-
-    let mut decode = kv_spans(
+    ));
+    out.push(kv_spans(
         data,
         "decode",
         &format!("{} tok/s", formatters::int(doc.decode_tps())),
         data.style(p.accent, true),
-    );
-    if data.history_decode.len() > 1 {
-        decode.push(Span::styled(
-            format!(" {}", formatters::sparkline(&data.history_decode, spark_width)),
-            data.style(p.muted, false),
-        ));
-    }
-    out.push(decode);
+    ));
 
     if let Some(now) = doc.current_decode_tps() {
         let batch = doc
@@ -1096,6 +1099,61 @@ fn render_system(frame: &mut Frame, data: &UiData, area: Rect) {
         }
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The HISTORY panel: one sparkline per series — the TUI's answer to
+/// splashmenubar's flyout graph tabs (decode, prefill, cache, gpu, cpu,
+/// ram), all six visible at once.
+fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
+    let p = data.theme;
+    if area.height < 2 {
+        return;
+    }
+    let label_w = 7usize;
+    let value_w = 11usize;
+    let spark_w = (area.width as usize).saturating_sub(label_w + value_w + 3);
+    let window = data.history.first().map(|s| s.values.len()).unwrap_or(0);
+    let mut lines: Vec<Line> = vec![Line::from(vec![
+        Span::styled("HISTORY", data.style(p.label, true)),
+        Span::styled(
+            format!("  {} samples · {}s apart", window, data.interval as u64),
+            data.style(p.muted, false),
+        ),
+    ])];
+    for series in &data.history {
+        let current = series.values.last().copied().flatten();
+        let spark = if spark_w > 2 {
+            formatters::sparkline(&series.values, spark_w)
+        } else {
+            String::new()
+        };
+        let (value_text, value_color) = match (series.kind, current) {
+            (SeriesKind::Speed, Some(v)) => (
+                format!("{} tok/s", formatters::int(Some(v))),
+                data.style(p.ok, false),
+            ),
+            (SeriesKind::Load, Some(v)) => (
+                formatters::percent(Some(v)),
+                data.style(data.level_color(v), false),
+            ),
+            (SeriesKind::Hit, Some(v)) => (
+                formatters::percent(Some(v)),
+                data.style(p.ok, false),
+            ),
+            _ => ("—".to_string(), data.style(p.muted, false)),
+        };
+        let pad =
+            " ".repeat(value_w.saturating_sub(value_text.chars().count()));
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{:<label_w$}", series.label),
+                data.style(p.muted, true),
+            ),
+            Span::styled(format!(" {spark} "), data.style(p.muted, false)),
+            Span::styled(format!("{pad}{value_text}"), value_color),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
