@@ -190,28 +190,35 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         sticky: i64,
         display: u8,
         height: usize,
+        /// Height kept when the full height does not fit: panels that
+        /// degrade to a summary row instead of vanishing.
+        fallback: usize,
     }
     let mut sections = vec![
-        Section { sticky: 85, display: 0, height: server_h },
-        Section { sticky: 95, display: 1, height: sessions_wanted },
-        Section { sticky: 80, display: 2, height: requests_h },
-        Section { sticky: 60, display: 3, height: events_h },
-        Section { sticky: 55, display: 4, height: harness_h },
-        Section { sticky: 83, display: 5, height: system_h },
-        Section { sticky: 84, display: 6, height: history_h },
+        Section { sticky: 85, display: 0, height: server_h, fallback: 0 },
+        Section { sticky: 95, display: 1, height: sessions_wanted, fallback: 0 },
+        Section { sticky: 80, display: 2, height: requests_h, fallback: 2 },
+        Section { sticky: 60, display: 3, height: events_h, fallback: 0 },
+        Section { sticky: 55, display: 4, height: harness_h, fallback: 0 },
+        Section { sticky: 83, display: 5, height: system_h, fallback: 0 },
+        Section { sticky: 84, display: 6, height: history_h, fallback: 0 },
     ];
     sections.retain(|s| s.height > 0);
 
-    // Keep pass: highest sticky first, each kept only if it fully fits the
-    // remaining budget.
+    // Keep pass: highest sticky first, each kept if it fits the remaining
+    // budget at full height — or, for panels that degrade, at fallback.
     let mut budget = area.height.saturating_sub(3) as i64; // header 2 + footer 1
     let mut kept_sticky: Vec<i64> = Vec::new();
-    let mut order: Vec<&Section> = sections.iter().collect();
+    let mut order: Vec<&mut Section> = sections.iter_mut().collect();
     order.sort_by(|a, b| b.sticky.cmp(&a.sticky));
     for s in order {
         if (s.height as i64) <= budget {
             budget -= s.height as i64;
             kept_sticky.push(s.sticky);
+        } else if (s.fallback as i64) <= budget {
+            budget -= s.fallback as i64;
+            kept_sticky.push(s.sticky);
+            s.height = s.fallback;
         }
     }
     sections.retain(|s| kept_sticky.contains(&s.sticky));
@@ -979,6 +986,33 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
     ));
     lines.push(Line::from(title));
 
+    if area.height <= 2 {
+        // Summary mode: oldest age and the request ledger — the two
+        // numbers an operator checks first when the rows won't fit.
+        let mut summary: Vec<Span> = Vec::new();
+        let oldest = active.iter().map(|r| r.age_ms).fold(0.0f64, f64::max);
+        if !active.is_empty() {
+            summary.push(Span::styled(
+                format!(" · oldest {}", formatters::ms(Some(oldest))),
+                data.style(p.muted, false),
+            ));
+        }
+        if let Some(doc) = &data.snap.status {
+            summary.push(Span::styled(
+                format!(
+                    " · {} sub / {} done · {} timed out",
+                    formatters::int(doc.requests_submitted().map(|v| v as f64)),
+                    formatters::int(doc.requests_completed().map(|v| v as f64)),
+                    formatters::int(doc.requests_timed_out().map(|v| v as f64)),
+                ),
+                data.style(p.muted, false),
+            ));
+        }
+        lines.push(Line::from(summary));
+        frame.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+
     for r in active.iter().take(6) {
         let gen = if r.max_new_tokens > 0 {
             format!(
@@ -1035,11 +1069,12 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
             Span::styled("  counters", data.style(p.muted, false)),
             Span::styled(
                 format!(
-                    "  {} submitted · {} done · {} cancelled · {} failed",
+                    "  {} submitted · {} done · {} cancelled · {} failed · {} timed out",
                     formatters::int(doc.requests_submitted().map(|v| v as f64)),
                     formatters::int(doc.requests_completed().map(|v| v as f64)),
                     formatters::int(doc.requests_cancelled().map(|v| v as f64)),
                     formatters::int(doc.requests_failed().map(|v| v as f64)),
+                    formatters::int(doc.requests_timed_out().map(|v| v as f64)),
                 ),
                 data.style(p.muted, false),
             ),
