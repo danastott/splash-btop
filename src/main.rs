@@ -312,7 +312,7 @@ impl App {
             mem_frac: doc.and_then(|d| {
                 let charged = d.charged_bytes()?;
                 let limit = d.memory_limit_bytes()?;
-                if limit > 0 {
+                if limit > 0.0 {
                     Some((charged as f64 / limit as f64).clamp(0.0, 1.0))
                 } else {
                     None
