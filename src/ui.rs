@@ -83,7 +83,6 @@ pub struct UiData<'a> {
     pub help: bool,
     pub attempts: &'a [Attempt],
     pub history: Vec<SeriesView>,
-    pub history_tab: usize,
 }
 
 /// One sparkline series in the HISTORY panel.
@@ -93,8 +92,6 @@ pub enum SeriesKind {
     Speed,
     /// A 0...1 load fraction — gauge-colored (green→yellow→red).
     Load,
-    /// A 0...1 hit rate — higher is better, so never colored as load.
-    Hit,
 }
 
 pub struct SeriesView {
@@ -177,7 +174,7 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
     };
     let harness_h = harness_height(data, area.width as usize);
     let system_h = 2;
-    let history_h = 7;
+    let history_h = 4;
     let sessions_wanted = data.snap.sessions.len().min(12) + 2
         + if data.expanded && !data.snap.sessions.is_empty() {
             1
@@ -197,7 +194,7 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         Section { sticky: 60, display: 3, height: events_h },
         Section { sticky: 55, display: 4, height: harness_h },
         Section { sticky: 50, display: 5, height: system_h },
-        Section { sticky: 52, display: 6, height: history_h },
+        Section { sticky: 48, display: 6, height: history_h },
     ];
     sections.retain(|s| s.height > 0);
 
@@ -1163,93 +1160,75 @@ fn render_system(frame: &mut Frame, data: &UiData, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-/// The HISTORY panel: the selected series as a bar chart — chunky
-/// columns that end warm as they climb, the look Splash Menu Bar's
-/// graph tabs use. The strip on top picks the series; Tab /
-/// Shift-Tab cycle it.
+/// The HISTORY panel: one live mini bar chart per metric — DECODE,
+/// PREFILL, CPU, GPU, RAM — side by side: a label row over three rows
+/// of chunky thermometer-colored columns, newest sample on the right.
+/// All five update every tick; nothing to select, nothing hidden.
 fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
     let p = data.theme;
-    if area.height < 2 {
+    if area.height < 2 || area.width < 12 {
         return;
     }
-    let sel = data.history_tab.min(data.history.len().saturating_sub(1));
+    let n = data.history.len().max(1);
+    let cw = (area.width as usize).saturating_sub(n - 1) / n;
+    let bar_h = (area.height - 1) as usize;
 
-    let mut head: Vec<Span> =
-        vec![Span::styled("HISTORY", data.style(p.label, true))];
-    for (i, series) in data.history.iter().enumerate() {
-        let label = if i == sel {
-            format!(" [{}]", series.label)
-        } else {
-            format!(" {}", series.label)
-        };
-        head.push(Span::styled(
-            label,
-            if i == sel {
-                data.style(p.accent, true)
-            } else {
-                data.style(p.muted, false)
-            },
-        ));
-    }
-    if let Some(v) = data.history[sel].values.last().copied().flatten() {
-        let now = match data.history[sel].kind {
-            SeriesKind::Speed => format!("{} tok/s", formatters::int(Some(v))),
-            _ => formatters::percent(Some(v)),
-        };
-        head.push(Span::styled(
-            format!("  · now {now}"),
-            data.style(p.muted, false),
+    let mut labels: Vec<Span> = Vec::new();
+    for (i, s) in data.history.iter().enumerate() {
+        if i > 0 {
+            labels.push(Span::raw(" "));
+        }
+        labels.push(Span::styled(
+            format!("{:<cw$}", s.label),
+            data.style(p.muted, true),
         ));
     }
     frame.render_widget(
-        Paragraph::new(Line::from(head)),
+        Paragraph::new(Line::from(labels)),
         Rect { height: 1, ..area },
     );
 
-    // One column per sample, newest on the right. Each column is a
-    // stack of blocks colored by how high the block sits, so tall bars
-    // end warm — the Splash Menu Bar graph's thermometer look.
-    let bar_h = (area.height - 1) as usize;
-    let series = &data.history[sel];
-    let cols = area.width as usize;
-    let values: Vec<Option<f64>> =
-        series.values.iter().rev().take(cols).rev().cloned().collect();
-    let (lo, hi) = match series.kind {
-        SeriesKind::Load | SeriesKind::Hit => (0.0, 1.0),
-        // Speed autoscales to the window's own range: a steady decode
-        // with a few percent of jitter would otherwise round to a
-        // solid block against a zero-based max.
-        SeriesKind::Speed => {
-            let mut lo = f64::INFINITY;
-            let mut hi = f64::NEG_INFINITY;
-            for v in values.iter().filter_map(|v| *v) {
-                lo = lo.min(v);
-                hi = hi.max(v);
-            }
-            if hi == f64::NEG_INFINITY {
-                return;
-            }
-            (lo, hi)
-        }
-    };
-    let span = hi - lo;
     let buf = frame.buffer_mut();
-    for (x, v) in values.iter().enumerate() {
-        let Some(v) = v else { continue };
-        // A perfectly steady series draws a flat mid-height band —
-        // "unchanged", not "full".
-        let height = if span <= 0.0 {
-            (bar_h / 2).max(1)
-        } else {
-            (((v - lo) / span) * bar_h as f64).round() as usize
+    for (i, s) in data.history.iter().enumerate() {
+        let x0 = area.x + (i * (cw + 1)) as u16;
+        let values: Vec<Option<f64>> =
+            s.values.iter().rev().take(cw).rev().cloned().collect();
+        let (lo, hi) = match s.kind {
+            SeriesKind::Load => (0.0, 1.0),
+            // Speed autoscales to the window's own range: a steady
+            // decode with a few percent of jitter would otherwise
+            // round to a solid block against a zero-based max.
+            SeriesKind::Speed => {
+                let mut lo = f64::INFINITY;
+                let mut hi = f64::NEG_INFINITY;
+                for v in values.iter().filter_map(|v| *v) {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                if hi == f64::NEG_INFINITY {
+                    continue;
+                }
+                (lo, hi)
+            }
         };
-        for row in 0..height.min(bar_h) {
-            let frac = (row + 1) as f64 / bar_h as f64;
-            let style = data.style(data.level_color(frac), false);
-            let pos = (area.x + x as u16, area.y + area.height - 1 - row as u16);
-            let mut cell = ratatui::buffer::Cell::new("█");
-            cell.set_style(style);
-            buf[pos] = cell;
+        let span = hi - lo;
+        for (x, v) in values.iter().enumerate() {
+            let Some(v) = v else { continue };
+            // A perfectly steady series draws a flat mid-height band —
+            // "unchanged", not "full".
+            let height = if span <= 0.0 {
+                (bar_h / 2).max(1)
+            } else {
+                (((v - lo) / span) * bar_h as f64).round() as usize
+            };
+            for row in 0..height.min(bar_h) {
+                let frac = (row + 1) as f64 / bar_h as f64;
+                let style = data.style(data.level_color(frac), false);
+                let pos = (x0 + x as u16, area.y + area.height - 1 - row as u16);
+                let mut cell = ratatui::buffer::Cell::new("█");
+                cell.set_style(style);
+                buf[pos] = cell;
+            }
         }
     }
 }
@@ -1263,7 +1242,6 @@ fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
         ("↑/↓", "select"),
         ("enter", "expand"),
         ("t", "theme"),
-        ("tab", "graph"),
         ("?", "help"),
     ] {
         spans.push(Span::styled(key, data.style(p.accent, true)));
@@ -1366,7 +1344,6 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
         ("↑ / ↓", "select a session"),
         ("enter", "expand the selected session's command line"),
         ("t", "cycle theme (default → dracula → light)"),
-        ("Tab / ⇧Tab", "pick the history graph shown"),
         ("?", "this help"),
         ("Esc", "close this help"),
     ] {
@@ -1397,11 +1374,11 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
 mod tests {
     use super::*;
 
-    /// The HISTORY panel draws the selected series' label bracketed and
-    /// fills bars for its samples — what Tab switches between.
+    /// The HISTORY panel draws one chart per series: every label
+    /// present and bars for the samples that exist.
     #[test]
-    fn test_history_draws_selected_series() {
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10))
+    fn test_history_draws_every_series() {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 6))
             .unwrap();
         let snap = Snapshot::default();
         let data = UiData {
@@ -1417,24 +1394,37 @@ mod tests {
                 SeriesView {
                     label: "DECODE",
                     kind: SeriesKind::Speed,
-                    values: vec![Some(1.0), Some(2.0)],
+                    values: vec![Some(1.0), Some(2.0), None, Some(3.0)],
                 },
                 SeriesView {
                     label: "PREFILL",
                     kind: SeriesKind::Speed,
-                    values: vec![Some(3.0)],
+                    values: vec![Some(9.0)],
+                },
+                SeriesView {
+                    label: "CPU",
+                    kind: SeriesKind::Load,
+                    values: vec![Some(0.5), Some(0.25)],
+                },
+                SeriesView {
+                    label: "GPU",
+                    kind: SeriesKind::Load,
+                    values: vec![Some(1.0)],
+                },
+                SeriesView {
+                    label: "RAM",
+                    kind: SeriesKind::Load,
+                    values: vec![Some(0.8), Some(0.9)],
                 },
             ],
-            history_tab: 1,
         };
         term.draw(|frame| render_history(frame, &data, frame.area()))
             .unwrap();
         let buffer = term.backend().buffer().clone();
         let content: String = buffer.content.iter().map(|c| c.symbol()).collect();
-        assert!(
-            content.contains("[PREFILL]"),
-            "the selected label is bracketed: {content:?}"
-        );
+        for label in ["DECODE", "PREFILL", "CPU", "GPU", "RAM"] {
+            assert!(content.contains(label), "{label} chart missing: {content:?}");
+        }
         assert!(content.contains('█'), "bars are drawn: {content:?}");
     }
 }

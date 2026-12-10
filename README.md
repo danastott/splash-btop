@@ -87,12 +87,11 @@ splash-btop --no-color
 - **System** — live cpu, GPU and RAM (bytes + gauge + %) and decode /
   prefill tok/s, each with a bar; the speed gauges scale against the
   recent window peak. The GPU device name comes from `/status`.
-- **History** — the selected metric as a bar chart over the last two
-  minutes: decode and prefill tok/s, cache hit rate, GPU and CPU
-  utilization (the driver's PerformanceStatistics — the figure Activity
-  Monitor's GPU history uses, read without privileges), and memory as
-  RAM %. `Tab` / `Shift-Tab` picks the series, like Splash Menu Bar's
-  graph tabs.
+- **History** — five live mini bar charts side by side, one per
+  metric: DECODE and PREFILL tok/s (the live batch speed while the
+  phase runs), CPU, GPU (the driver's PerformanceStatistics — the
+  figure Activity Monitor's GPU history uses, read without privileges)
+  and RAM, each over the last two minutes, newest sample on the right.
 
 ### Discovery
 

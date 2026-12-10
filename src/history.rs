@@ -5,7 +5,6 @@
 pub struct Sample {
     pub decode_tps: Option<f64>,
     pub prefill_tps: Option<f64>,
-    pub cache_hit: Option<f64>,
     pub gpu: Option<f64>,
     pub cpu: Option<f64>,
     pub ram: Option<f64>,
