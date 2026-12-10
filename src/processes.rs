@@ -220,6 +220,7 @@ pub fn scan(
     sys: &SysMon,
     target_port: Option<u16>,
     target_model: Option<&str>,
+    config_links: &HashMap<String, (String, u16)>,
 ) -> Vec<Session> {
     let Some(ps) = procutil::capture(
         "/bin/ps",
@@ -291,6 +292,15 @@ pub fn scan(
             let marker = find_marker(&c.command, target_port, target_model)
                 .or_else(|| {
                     env.and_then(|e| find_marker(e, target_port, target_model))
+                })
+                // Harnesses whose splash connection lives in a config
+                // file (omp's models.yml, pi's models.json, …) leave no
+                // trace in the process env; the tick's config states say
+                // so per harness.
+                .or_else(|| {
+                    config_links
+                        .get(c.harness.id)
+                        .map(|(m, p)| (m.clone(), Some(*p)))
                 });
             Session {
                 harness: c.harness,

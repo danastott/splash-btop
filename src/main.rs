@@ -20,6 +20,7 @@ mod sysmon;
 mod term;
 mod ui;
 
+use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -279,10 +280,27 @@ impl App {
             .as_ref()
             .map(|s| harness::all_states(&harness::HarnessTarget { port: s.port }, None))
             .unwrap_or_default();
+        // Config-file connections (omp's models.yml, pi's models.json,
+        // …) point at a port; feed the connected ones to the scan so
+        // those harnesses' processes count as connected.
+        let config_links: HashMap<String, (String, u16)> = self
+            .harness_states
+            .iter()
+            .filter(|(_, _, state)| matches!(state, harness::HarnessConfigState::Connected))
+            .filter_map(|(id, _, _)| {
+                self.server.as_ref().map(|s| {
+                    (
+                        id.clone(),
+                        (harness::config_file_label(id).to_string(), s.port),
+                    )
+                })
+            })
+            .collect();
         self.sessions = processes::scan(
             &self.sysmon,
             self.server.as_ref().map(|s| s.port),
             self.server.as_ref().and_then(|s| s.doc.served_model()),
+            &config_links,
         );
 
         // 4. The server log, when one exists.

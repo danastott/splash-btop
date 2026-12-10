@@ -45,6 +45,19 @@ pub const READABLE: &[&str] = &[
     "claude", "codex", "opencode", "pi", "hermes", "omp", "kilo",
 ];
 
+/// Config file name per harness id, for the connection column when the
+/// splash connection lives in the config rather than the environment.
+pub fn config_file_label(id: &str) -> &'static str {
+    match id {
+        "claude" => "settings.json",
+        "codex" => "config.toml",
+        "pi" => "models.json",
+        "omp" => "models.yml",
+        "hermes" => "config.yaml",
+        _ => "config",
+    }
+}
+
 /// The status of one harness by id (processes::HARNESS_CATALOG's ids).
 /// Harnesses without a portable reader report NotConfigured.
 pub fn status(id: &str, target: &HarnessTarget, home: Option<&Path>) -> HarnessConfigState {
