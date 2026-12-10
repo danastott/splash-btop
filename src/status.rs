@@ -159,6 +159,7 @@ impl StatusDoc {
         itl_p95_ms => ["metrics", "itl_ms", "p95"],
         draft_acceptance => ["metrics", "draft_acceptance_rate"],
         current_decode_tps => ["metrics", "current_decode_batch", "tokens_per_second"],
+        current_prefill_tps => ["metrics", "current_prefill_batch", "tokens_per_second"],
     }
     int_accessors! {
         current_decode_width => ["metrics", "current_decode_batch", "width"],
@@ -327,7 +328,8 @@ mod tests {
         "ttft_ms": { "p50": 100.5, "p95": 200.5 },
         "itl_ms": { "p50": 7.6, "p95": 21.6 },
         "draft_acceptance_rate": 0.626,
-        "current_decode_batch": { "width": 1, "tokens_per_second": 66.4 }
+        "current_decode_batch": { "width": 1, "tokens_per_second": 66.4 },
+        "current_prefill_batch": { "width": 2, "tokens_per_second": 931.8 }
       },
       "memory_governor": {
         "charged_bytes": 30254171136, "limit_bytes": 54549532836,
@@ -382,6 +384,7 @@ mod tests {
         assert_eq!(doc.itl_p95_ms(), Some(21.6));
         assert_eq!(doc.draft_acceptance(), Some(0.626));
         assert_eq!(doc.current_decode_width(), Some(1));
+        assert_eq!(doc.current_prefill_tps(), Some(931.8));
         assert_eq!(doc.prefilling(), Some(1));
         assert_eq!(doc.decoding(), Some(2));
         assert_eq!(doc.requests_submitted(), Some(2854));

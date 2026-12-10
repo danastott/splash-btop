@@ -84,8 +84,9 @@ splash-btop --no-color
   lifetime counters.
 - **Harness config** — where each harness's persistent configuration
   points: ● this server, ○ elsewhere, – not configured, ! unreadable.
-- **System** — CPU and memory as Activity Monitor counts them, and the
-  GPU device (Metal memory comes from `/status`).
+- **System** — live cpu, GPU and RAM (bytes + gauge + %) and decode /
+  prefill tok/s, each with a bar; the speed gauges scale against the
+  recent window peak. The GPU device name comes from `/status`.
 - **History** — the selected metric as a bar chart over the last two
   minutes: decode and prefill tok/s, cache hit rate, GPU and CPU
   utilization (the driver's PerformanceStatistics — the figure Activity

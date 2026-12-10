@@ -1061,30 +1061,25 @@ fn render_system(frame: &mut Frame, data: &UiData, area: Rect) {
     let mut spans = vec![Span::styled("SYSTEM  ", data.style(p.label, true))];
     match data.snap.usage.cpu {
         Some(cpu) => spans.push(Span::styled(
-            format!("cpu {}", formatters::pct(Some(cpu * 100.0), 0)),
+            format!(
+                "cpu {} {}",
+                formatters::pct(Some(cpu * 100.0), 0),
+                formatters::bar(Some(cpu), 4)
+            ),
             data.style(data.level_color(cpu), false),
         )),
         None => spans.push(Span::styled("cpu —", data.style(p.muted, false))),
     }
-    if let Some(doc) = &data.snap.status {
-        if let Some(v) = doc.decode_tps() {
-            spans.push(Span::styled(
-                format!(" · dec {}", formatters::int(Some(v))),
-                data.style(p.accent, false),
-            ));
-        }
-        if let Some(v) = doc.prefill_tps() {
-            spans.push(Span::styled(
-                format!(" · pre {}", formatters::int(Some(v))),
-                data.style(p.ok, false),
-            ));
-        }
-    }
-    if let Some(gpu) = data.snap.usage.gpu {
-        spans.push(Span::styled(
-            format!(" · gpu {}", formatters::percent(Some(gpu))),
+    match data.snap.usage.gpu {
+        Some(gpu) => spans.push(Span::styled(
+            format!(
+                " · gpu {} {}",
+                formatters::percent(Some(gpu)),
+                formatters::bar(Some(gpu), 4)
+            ),
             data.style(data.level_color(gpu), false),
-        ));
+        )),
+        None => spans.push(Span::styled(" · gpu —", data.style(p.muted, false))),
     }
     if let (Some(used), Some(total)) = (data.snap.usage.memory_used, data.snap.usage.memory_total)
     {
@@ -1092,17 +1087,63 @@ fn render_system(frame: &mut Frame, data: &UiData, area: Rect) {
             let fraction = used as f64 / total as f64;
             spans.push(Span::styled(
                 format!(
-                    " · mem {}/{} {}",
+                    " · ram {}/{} {} {}",
                     formatters::bytes(Some(used as f64)),
                     formatters::bytes(Some(total as f64)),
-                    formatters::bar(Some(fraction), 10)
+                    formatters::bar(Some(fraction), 4),
+                    formatters::percent(Some(fraction)),
                 ),
                 data.style(data.level_color(fraction), false),
             ));
-            spans.push(Span::styled(
-                format!(" {}", formatters::percent(Some(fraction))),
-                data.style(p.muted, false),
-            ));
+        }
+    }
+    // Speed gauges scale against the recent window peak, so the bar
+    // reads "how close to the peak reached in the last two minutes".
+    let peak = |label: &str| -> f64 {
+        data.history
+            .iter()
+            .find(|s| s.label == label)
+            .map(|s| s.values.iter().filter_map(|v| *v).fold(0.0f64, f64::max))
+            .unwrap_or(0.0)
+    };
+    if let Some(doc) = &data.snap.status {
+        // Like Splash Menu Bar: the live batch speed only while the
+        // scheduler reports the phase; between phases the gauge rests.
+        let decoding_now = doc.decoding().unwrap_or(0) > 0;
+        let prefilling_now = doc.prefilling().unwrap_or(0) > 0;
+        match if decoding_now { doc.current_decode_tps() } else { None } {
+            Some(v) => {
+                let pk = peak("DECODE");
+                let frac = if pk > 0.0 { Some(v / pk) } else { None };
+                spans.push(Span::styled(
+                    format!(
+                        " · dec {} {}",
+                        formatters::int(Some(v)),
+                        formatters::bar(frac, 4)
+                    ),
+                    data.style(p.accent, false),
+                ));
+            }
+            None => {
+                spans.push(Span::styled(" · dec —", data.style(p.muted, false)))
+            }
+        }
+        match if prefilling_now { doc.current_prefill_tps() } else { None } {
+            Some(v) => {
+                let pk = peak("PREFILL");
+                let frac = if pk > 0.0 { Some(v / pk) } else { None };
+                spans.push(Span::styled(
+                    format!(
+                        " · pre {} {}",
+                        formatters::int(Some(v)),
+                        formatters::bar(frac, 4)
+                    ),
+                    data.style(p.ok, false),
+                ));
+            }
+            None => {
+                spans.push(Span::styled(" · pre —", data.style(p.muted, false)))
+            }
         }
     }
     if let Some(doc) = &data.snap.status {
