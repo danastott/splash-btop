@@ -79,10 +79,12 @@ splash-btop --no-color
   points: ● this server, ○ elsewhere, – not configured, ! unreadable.
 - **System** — CPU and memory as Activity Monitor counts them, and the
   GPU device (Metal memory comes from `/status`).
-- **History** — one sparkline per metric over the last two minutes:
-  decode and prefill tok/s, cache hit rate, GPU and CPU utilization
-  (the driver's PerformanceStatistics — the figure Activity Monitor's
-  GPU history uses, read without privileges), and memory as RAM %.
+- **History** — the selected metric as a bar chart over the last two
+  minutes: decode and prefill tok/s, cache hit rate, GPU and CPU
+  utilization (the driver's PerformanceStatistics — the figure Activity
+  Monitor's GPU history uses, read without privileges), and memory as
+  RAM %. `Tab` / `Shift-Tab` picks the series, like Splash Menu Bar's
+  graph tabs.
 
 ### Discovery
 

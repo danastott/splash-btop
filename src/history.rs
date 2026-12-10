@@ -1,4 +1,4 @@
-//! A fixed-capacity ring of recent samples behind the sparklines — 120
+//! A fixed-capacity ring of recent samples behind the HISTORY bars — 120
 //! samples at a 1 s interval covers two minutes of history.
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -33,7 +33,7 @@ impl History {
     }
 
     /// The samples' values for one field, oldest first (missing values
-    /// included as None, so the sparkline can draw gaps).
+    /// included as None, so the bars can draw gaps).
     pub fn values(&self, field: fn(&Sample) -> Option<f64>) -> Vec<Option<f64>> {
         self.samples.iter().map(field).collect()
     }

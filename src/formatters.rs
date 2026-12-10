@@ -132,29 +132,6 @@ pub fn bar(fraction: Option<f64>, width: usize) -> String {
     out
 }
 
-/// Unicode-block sparkline (▁▂▃▄▅▆▇█) scaled to the window's maximum;
-/// missing samples draw as spaces. Empty input draws empty.
-pub fn sparkline(values: &[Option<f64>], width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    let samples: Vec<Option<f64>> =
-        values.iter().rev().take(width).rev().cloned().collect();
-    let max_v = samples.iter().filter_map(|v| *v).fold(0.0f64, f64::max);
-    let blocks = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let mut out = String::new();
-    for v in &samples {
-        match v {
-            Some(v) if max_v > 0.0 => {
-                let idx = (((v / max_v) * 7.999).floor() as usize).min(7);
-                out.push(blocks[idx]);
-            }
-            _ => out.push(' '),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,16 +175,6 @@ mod tests {
         assert_eq!(bar(Some(1.4), 3), "███");
         assert_eq!(bar(Some(-1.0), 3), "░░░");
         assert_eq!(bar(Some(0.5), 0), "");
-    }
-
-    #[test]
-    fn test_sparkline() {
-        assert_eq!(sparkline(&[Some(0.0), Some(0.5), Some(1.0)], 3).chars().count(), 3);
-        assert_eq!(sparkline(&[], 5), "");
-        // A zero-max window draws spaces, not a divide-by-zero.
-        assert_eq!(sparkline(&[Some(0.0), Some(0.0)], 2), "  ");
-        // Missing samples draw as spaces.
-        assert_eq!(sparkline(&[None, Some(1.0)], 2), " █");
     }
 
     #[test]

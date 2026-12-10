@@ -83,6 +83,7 @@ pub struct UiData<'a> {
     pub help: bool,
     pub attempts: &'a [Attempt],
     pub history: Vec<SeriesView>,
+    pub history_tab: usize,
 }
 
 /// One sparkline series in the HISTORY panel.
@@ -196,7 +197,7 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         Section { sticky: 60, display: 3, height: events_h },
         Section { sticky: 55, display: 4, height: harness_h },
         Section { sticky: 50, display: 5, height: system_h },
-        Section { sticky: 48, display: 6, height: history_h },
+        Section { sticky: 52, display: 6, height: history_h },
     ];
     sections.retain(|s| s.height > 0);
 
@@ -1101,59 +1102,79 @@ fn render_system(frame: &mut Frame, data: &UiData, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-/// The HISTORY panel: one sparkline per series — the TUI's answer to
-/// splashmenubar's flyout graph tabs (decode, prefill, cache, gpu, cpu,
-/// ram), all six visible at once.
+/// The HISTORY panel: the selected series as a bar chart — chunky
+/// columns that end warm as they climb, the look Splash Menu Bar's
+/// graph tabs use. The strip on top picks the series; Tab /
+/// Shift-Tab cycle it.
 fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
     let p = data.theme;
     if area.height < 2 {
         return;
     }
-    let label_w = 7usize;
-    let value_w = 11usize;
-    let spark_w = (area.width as usize).saturating_sub(label_w + value_w + 3);
-    let window = data.history.first().map(|s| s.values.len()).unwrap_or(0);
-    let mut lines: Vec<Line> = vec![Line::from(vec![
-        Span::styled("HISTORY", data.style(p.label, true)),
-        Span::styled(
-            format!("  {} samples · {}s apart", window, data.interval as u64),
-            data.style(p.muted, false),
-        ),
-    ])];
-    for series in &data.history {
-        let current = series.values.last().copied().flatten();
-        let spark = if spark_w > 2 {
-            formatters::sparkline(&series.values, spark_w)
+    let sel = data.history_tab.min(data.history.len().saturating_sub(1));
+
+    let mut head: Vec<Span> =
+        vec![Span::styled("HISTORY", data.style(p.label, true))];
+    for (i, series) in data.history.iter().enumerate() {
+        let label = if i == sel {
+            format!(" [{}]", series.label)
         } else {
-            String::new()
+            format!(" {}", series.label)
         };
-        let (value_text, value_color) = match (series.kind, current) {
-            (SeriesKind::Speed, Some(v)) => (
-                format!("{} tok/s", formatters::int(Some(v))),
-                data.style(p.ok, false),
-            ),
-            (SeriesKind::Load, Some(v)) => (
-                formatters::percent(Some(v)),
-                data.style(data.level_color(v), false),
-            ),
-            (SeriesKind::Hit, Some(v)) => (
-                formatters::percent(Some(v)),
-                data.style(p.ok, false),
-            ),
-            _ => ("—".to_string(), data.style(p.muted, false)),
-        };
-        let pad =
-            " ".repeat(value_w.saturating_sub(value_text.chars().count()));
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{:<label_w$}", series.label),
-                data.style(p.muted, true),
-            ),
-            Span::styled(format!(" {spark} "), data.style(p.muted, false)),
-            Span::styled(format!("{pad}{value_text}"), value_color),
-        ]));
+        head.push(Span::styled(
+            label,
+            if i == sel {
+                data.style(p.accent, true)
+            } else {
+                data.style(p.muted, false)
+            },
+        ));
     }
-    frame.render_widget(Paragraph::new(lines), area);
+    if let Some(v) = data.history[sel].values.last().copied().flatten() {
+        let now = match data.history[sel].kind {
+            SeriesKind::Speed => format!("{} tok/s", formatters::int(Some(v))),
+            _ => formatters::percent(Some(v)),
+        };
+        head.push(Span::styled(
+            format!("  · now {now}"),
+            data.style(p.muted, false),
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(head)),
+        Rect { height: 1, ..area },
+    );
+
+    // One column per sample, newest on the right. Each column is a
+    // stack of blocks colored by how high the block sits, so tall bars
+    // end warm — the Splash Menu Bar graph's thermometer look.
+    let bar_h = (area.height - 1) as usize;
+    let series = &data.history[sel];
+    let cols = area.width as usize;
+    let values: Vec<Option<f64>> =
+        series.values.iter().rev().take(cols).rev().cloned().collect();
+    let max_v = match series.kind {
+        SeriesKind::Load | SeriesKind::Hit => 1.0,
+        SeriesKind::Speed => {
+            values.iter().filter_map(|v| *v).fold(0.0f64, f64::max)
+        }
+    };
+    if max_v <= 0.0 {
+        return;
+    }
+    let buf = frame.buffer_mut();
+    for (x, v) in values.iter().enumerate() {
+        let Some(v) = v else { continue };
+        let height = ((*v / max_v) * bar_h as f64).round() as usize;
+        for row in 0..height.min(bar_h) {
+            let frac = (row + 1) as f64 / bar_h as f64;
+            let style = data.style(data.level_color(frac), false);
+            let pos = (area.x + x as u16, area.y + area.height - 1 - row as u16);
+            let mut cell = ratatui::buffer::Cell::new("█");
+            cell.set_style(style);
+            buf[pos] = cell;
+        }
+    }
 }
 
 fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
@@ -1165,6 +1186,7 @@ fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
         ("↑/↓", "select"),
         ("enter", "expand"),
         ("t", "theme"),
+        ("tab", "graph"),
         ("?", "help"),
     ] {
         spans.push(Span::styled(key, data.style(p.accent, true)));
@@ -1267,6 +1289,7 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
         ("↑ / ↓", "select a session"),
         ("enter", "expand the selected session's command line"),
         ("t", "cycle theme (default → dracula → light)"),
+        ("Tab / ⇧Tab", "pick the history graph shown"),
         ("?", "this help"),
         ("Esc", "close this help"),
     ] {
@@ -1291,4 +1314,50 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
         )));
     }
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The HISTORY panel draws the selected series' label bracketed and
+    /// fills bars for its samples — what Tab switches between.
+    #[test]
+    fn test_history_draws_selected_series() {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10))
+            .unwrap();
+        let snap = Snapshot::default();
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            selected: 0,
+            expanded: false,
+            help: false,
+            attempts: &[],
+            history: vec![
+                SeriesView {
+                    label: "DECODE",
+                    kind: SeriesKind::Speed,
+                    values: vec![Some(1.0), Some(2.0)],
+                },
+                SeriesView {
+                    label: "PREFILL",
+                    kind: SeriesKind::Speed,
+                    values: vec![Some(3.0)],
+                },
+            ],
+            history_tab: 1,
+        };
+        term.draw(|frame| render_history(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let content: String = buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(
+            content.contains("[PREFILL]"),
+            "the selected label is bracketed: {content:?}"
+        );
+        assert!(content.contains('█'), "bars are drawn: {content:?}");
+    }
 }

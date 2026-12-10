@@ -146,6 +146,7 @@ struct App {
     preferred_port: Option<u16>,
     sysmon: SysMon,
     history: History,
+    history_tab: usize,
     logtail: RequestLog,
     server: Option<Discovered>,
     models: Vec<ModelInfo>,
@@ -200,6 +201,7 @@ impl App {
             preferred_port,
             sysmon: SysMon::new(),
             history: History::new(120),
+            history_tab: 0,
             logtail,
             server: None,
             models: Vec::new(),
@@ -279,7 +281,7 @@ impl App {
         // 3. The server log, when one exists.
         self.logtail.poll();
 
-        // 4. Host load, and the sparkline history.
+        // 4. Host load, and the history samples.
         self.usage = self.sysmon.sample();
         let doc = self.server.as_ref().map(|s| &s.doc);
         self.history.push(Sample {
@@ -356,6 +358,7 @@ impl App {
                     values: self.history.values(|s| s.ram),
                 },
             ],
+            history_tab: self.history_tab,
         }
     }
 
@@ -451,6 +454,15 @@ impl App {
                                 self.theme = ui::theme_next(self.theme.name);
                                 self.config.theme = Some(self.theme.name.to_string());
                                 config::save(&self.config);
+                                needs_draw = true;
+                            }
+                            KeyCode::Tab => {
+                                // Six series, see ui_data's history vec.
+                                self.history_tab = (self.history_tab + 1) % 6;
+                                needs_draw = true;
+                            }
+                            KeyCode::BackTab => {
+                                self.history_tab = (self.history_tab + 5) % 6;
                                 needs_draw = true;
                             }
                             KeyCode::Char('?') => {
