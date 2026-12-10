@@ -146,6 +146,7 @@ struct App {
     preferred_port: Option<u16>,
     sysmon: SysMon,
     history: History,
+    history_tab: usize,
     logtail: RequestLog,
     server: Option<Discovered>,
     models: Vec<ModelInfo>,
@@ -200,6 +201,7 @@ impl App {
             preferred_port,
             sysmon: SysMon::new(),
             history: History::new(120),
+            history_tab: 0,
             logtail,
             server: None,
             models: Vec::new(),
@@ -298,6 +300,7 @@ impl App {
             } else {
                 None
             },
+            cache_hit: doc.and_then(|d| d.cache_block_hit_rate()),
             gpu: self.usage.gpu,
             cpu: self.usage.cpu,
             ram: self.usage.ram(),
@@ -362,7 +365,13 @@ impl App {
                     kind: SeriesKind::Load,
                     values: self.history.values(|s| s.ram),
                 },
+                SeriesView {
+                    label: "CACHE",
+                    kind: SeriesKind::Hit,
+                    values: self.history.values(|s| s.cache_hit),
+                },
             ],
+            history_tab: self.history_tab,
         }
     }
 
@@ -458,6 +467,15 @@ impl App {
                                 self.theme = ui::theme_next(self.theme.name);
                                 self.config.theme = Some(self.theme.name.to_string());
                                 config::save(&self.config);
+                                needs_draw = true;
+                            }
+                            KeyCode::Tab => {
+                                // Six series, see ui_data's history vec.
+                                self.history_tab = (self.history_tab + 1) % 6;
+                                needs_draw = true;
+                            }
+                            KeyCode::BackTab => {
+                                self.history_tab = (self.history_tab + 5) % 6;
                                 needs_draw = true;
                             }
                             KeyCode::Char('?') => {

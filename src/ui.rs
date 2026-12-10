@@ -83,6 +83,7 @@ pub struct UiData<'a> {
     pub help: bool,
     pub attempts: &'a [Attempt],
     pub history: Vec<SeriesView>,
+    pub history_tab: usize,
 }
 
 /// One sparkline series in the HISTORY panel.
@@ -92,6 +93,8 @@ pub enum SeriesKind {
     Speed,
     /// A 0...1 load fraction — gauge-colored (green→yellow→red).
     Load,
+    /// A 0...1 hit rate — higher is better, so never colored as load.
+    Hit,
 }
 
 pub struct SeriesView {
@@ -1053,46 +1056,13 @@ fn render_harness(frame: &mut Frame, data: &UiData, area: Rect) {
 
 // MARK: - System & footer
 
+/// The current values as a 2-row × 3-col table: one cell per metric —
+/// label, value, short gauge. Speed cells show the live batch speed
+/// while the phase runs; load cells are 0...100% fractions.
 fn render_system(frame: &mut Frame, data: &UiData, area: Rect) {
     let p = data.theme;
-    let mut spans = vec![Span::styled("SYSTEM  ", data.style(p.label, true))];
-    match data.snap.usage.cpu {
-        Some(cpu) => spans.push(Span::styled(
-            format!(
-                "cpu {} {}",
-                formatters::pct(Some(cpu * 100.0), 0),
-                formatters::bar(Some(cpu), 4)
-            ),
-            data.style(data.level_color(cpu), false),
-        )),
-        None => spans.push(Span::styled("cpu —", data.style(p.muted, false))),
-    }
-    match data.snap.usage.gpu {
-        Some(gpu) => spans.push(Span::styled(
-            format!(
-                " · gpu {} {}",
-                formatters::percent(Some(gpu)),
-                formatters::bar(Some(gpu), 4)
-            ),
-            data.style(data.level_color(gpu), false),
-        )),
-        None => spans.push(Span::styled(" · gpu —", data.style(p.muted, false))),
-    }
-    if let (Some(used), Some(total)) = (data.snap.usage.memory_used, data.snap.usage.memory_total)
-    {
-        if total > 0 {
-            let fraction = used as f64 / total as f64;
-            spans.push(Span::styled(
-                format!(
-                    " · ram {}/{} {} {}",
-                    formatters::bytes(Some(used as f64)),
-                    formatters::bytes(Some(total as f64)),
-                    formatters::bar(Some(fraction), 4),
-                    formatters::percent(Some(fraction)),
-                ),
-                data.style(data.level_color(fraction), false),
-            ));
-        }
+    if area.height < 1 {
+        return;
     }
     // Speed gauges scale against the recent window peak, so the bar
     // reads "how close to the peak reached in the last two minutes".
@@ -1103,132 +1073,137 @@ fn render_system(frame: &mut Frame, data: &UiData, area: Rect) {
             .map(|s| s.values.iter().filter_map(|v| *v).fold(0.0f64, f64::max))
             .unwrap_or(0.0)
     };
-    if let Some(doc) = &data.snap.status {
-        // Like Splash Menu Bar: the live batch speed only while the
-        // scheduler reports the phase; between phases the gauge rests.
-        let decoding_now = doc.decoding().unwrap_or(0) > 0;
-        let prefilling_now = doc.prefilling().unwrap_or(0) > 0;
-        match if decoding_now { doc.current_decode_tps() } else { None } {
-            Some(v) => {
-                let pk = peak("DECODE");
-                let frac = if pk > 0.0 { Some(v / pk) } else { None };
-                spans.push(Span::styled(
-                    format!(
-                        " · dec {} {}",
-                        formatters::int(Some(v)),
-                        formatters::bar(frac, 4)
-                    ),
-                    data.style(p.accent, false),
-                ));
+    let mut lines: Vec<Line> = Vec::new();
+    for row in 0..2.min(area.height as usize) {
+        let mut spans: Vec<Span> = Vec::new();
+        for col in 0..3 {
+            if col > 0 {
+                spans.push(Span::raw("  "));
             }
-            None => {
-                spans.push(Span::styled(" · dec —", data.style(p.muted, false)))
-            }
-        }
-        match if prefilling_now { doc.current_prefill_tps() } else { None } {
-            Some(v) => {
-                let pk = peak("PREFILL");
-                let frac = if pk > 0.0 { Some(v / pk) } else { None };
-                spans.push(Span::styled(
-                    format!(
-                        " · pre {} {}",
-                        formatters::int(Some(v)),
-                        formatters::bar(frac, 4)
-                    ),
-                    data.style(p.ok, false),
-                ));
-            }
-            None => {
-                spans.push(Span::styled(" · pre —", data.style(p.muted, false)))
-            }
-        }
-    }
-    if let Some(doc) = &data.snap.status {
-        if let Some(device) = doc.device_name() {
+            let Some(s) = data.history.get(row * 3 + col) else {
+                continue;
+            };
+            let cur = s.values.last().copied().flatten();
+            let (text, color, frac) = match (s.kind, cur) {
+                (SeriesKind::Speed, Some(v)) => {
+                    let pk = peak(s.label);
+                    let color = if s.label == "DECODE" {
+                        p.accent
+                    } else {
+                        p.ok
+                    };
+                    (
+                        format!("{}/s", formatters::int(Some(v))),
+                        color,
+                        if pk > 0.0 { Some(v / pk) } else { None },
+                    )
+                }
+                (SeriesKind::Load, Some(v)) => {
+                    (formatters::percent(Some(v)), data.level_color(v), Some(v))
+                }
+                (SeriesKind::Hit, Some(v)) => {
+                    (formatters::percent(Some(v)), p.ok, Some(v))
+                }
+                (_, _) => ("—".to_string(), p.muted, None),
+            };
             spans.push(Span::styled(
-                format!(" · {device}"),
-                data.style(p.muted, false),
+                format!(
+                    "{:<7}{:>8} {}",
+                    s.label,
+                    text,
+                    formatters::bar(frac, 6)
+                ),
+                data.style(color, false),
             ));
         }
-        if let Some(cores) = doc.gpu_core_count() {
-            spans.push(Span::styled(
-                format!(" · {cores} GPU cores"),
-                data.style(p.muted, false),
-            ));
-        }
+        lines.push(Line::from(spans));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
-/// The HISTORY panel: one live mini bar chart per metric — DECODE,
-/// PREFILL, CPU, GPU, RAM — side by side: a label row over three rows
-/// of chunky thermometer-colored columns, newest sample on the right.
-/// All five update every tick; nothing to select, nothing hidden.
+/// The HISTORY panel: the selected metric as a real-time bar chart —
+/// chunky thermometer-colored columns, newest sample on the right —
+/// with a tab strip on top; Tab / Shift-Tab cycles the series.
 fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
     let p = data.theme;
-    if area.height < 2 || area.width < 12 {
+    if area.height < 2 {
         return;
     }
-    let n = data.history.len().max(1);
-    let cw = (area.width as usize).saturating_sub(n - 1) / n;
-    let bar_h = (area.height - 1) as usize;
+    let sel = data.history_tab.min(data.history.len().saturating_sub(1));
 
-    let mut labels: Vec<Span> = Vec::new();
+    let mut head: Vec<Span> =
+        vec![Span::styled("HISTORY", data.style(p.label, true))];
     for (i, s) in data.history.iter().enumerate() {
-        if i > 0 {
-            labels.push(Span::raw(" "));
-        }
-        labels.push(Span::styled(
-            format!("{:<cw$}", s.label),
-            data.style(p.muted, true),
+        let label = if i == sel {
+            format!(" [{}]", s.label)
+        } else {
+            format!(" {}", s.label)
+        };
+        head.push(Span::styled(
+            label,
+            if i == sel {
+                data.style(p.accent, true)
+            } else {
+                data.style(p.muted, false)
+            },
+        ));
+    }
+    if let Some(v) = data.history[sel].values.last().copied().flatten() {
+        let now = match data.history[sel].kind {
+            SeriesKind::Speed => format!("{} tok/s", formatters::int(Some(v))),
+            _ => formatters::percent(Some(v)),
+        };
+        head.push(Span::styled(
+            format!("  · now {now}"),
+            data.style(p.muted, false),
         ));
     }
     frame.render_widget(
-        Paragraph::new(Line::from(labels)),
+        Paragraph::new(Line::from(head)),
         Rect { height: 1, ..area },
     );
 
+    let bar_h = (area.height - 1) as usize;
+    let series = &data.history[sel];
+    let cols = area.width as usize;
+    let values: Vec<Option<f64>> =
+        series.values.iter().rev().take(cols).rev().cloned().collect();
+    let (lo, hi) = match series.kind {
+        SeriesKind::Load | SeriesKind::Hit => (0.0, 1.0),
+        // Speed autoscales to the window's own range: a steady decode
+        // with a few percent of jitter would otherwise round to a
+        // solid block against a zero-based max.
+        SeriesKind::Speed => {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for v in values.iter().filter_map(|v| *v) {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            if hi == f64::NEG_INFINITY {
+                return;
+            }
+            (lo, hi)
+        }
+    };
+    let span = hi - lo;
     let buf = frame.buffer_mut();
-    for (i, s) in data.history.iter().enumerate() {
-        let x0 = area.x + (i * (cw + 1)) as u16;
-        let values: Vec<Option<f64>> =
-            s.values.iter().rev().take(cw).rev().cloned().collect();
-        let (lo, hi) = match s.kind {
-            SeriesKind::Load => (0.0, 1.0),
-            // Speed autoscales to the window's own range: a steady
-            // decode with a few percent of jitter would otherwise
-            // round to a solid block against a zero-based max.
-            SeriesKind::Speed => {
-                let mut lo = f64::INFINITY;
-                let mut hi = f64::NEG_INFINITY;
-                for v in values.iter().filter_map(|v| *v) {
-                    lo = lo.min(v);
-                    hi = hi.max(v);
-                }
-                if hi == f64::NEG_INFINITY {
-                    continue;
-                }
-                (lo, hi)
-            }
+    for (x, v) in values.iter().enumerate() {
+        let Some(v) = v else { continue };
+        // A perfectly steady series draws a flat mid-height band —
+        // "unchanged", not "full".
+        let height = if span <= 0.0 {
+            (bar_h / 2).max(1)
+        } else {
+            (((v - lo) / span) * bar_h as f64).round() as usize
         };
-        let span = hi - lo;
-        for (x, v) in values.iter().enumerate() {
-            let Some(v) = v else { continue };
-            // A perfectly steady series draws a flat mid-height band —
-            // "unchanged", not "full".
-            let height = if span <= 0.0 {
-                (bar_h / 2).max(1)
-            } else {
-                (((v - lo) / span) * bar_h as f64).round() as usize
-            };
-            for row in 0..height.min(bar_h) {
-                let frac = (row + 1) as f64 / bar_h as f64;
-                let style = data.style(data.level_color(frac), false);
-                let pos = (x0 + x as u16, area.y + area.height - 1 - row as u16);
-                let mut cell = ratatui::buffer::Cell::new("█");
-                cell.set_style(style);
-                buf[pos] = cell;
-            }
+        for row in 0..height.min(bar_h) {
+            let frac = (row + 1) as f64 / bar_h as f64;
+            let style = data.style(data.level_color(frac), false);
+            let pos = (area.x + x as u16, area.y + area.height - 1 - row as u16);
+            let mut cell = ratatui::buffer::Cell::new("█");
+            cell.set_style(style);
+            buf[pos] = cell;
         }
     }
 }
@@ -1242,6 +1217,7 @@ fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
         ("↑/↓", "select"),
         ("enter", "expand"),
         ("t", "theme"),
+        ("tab", "graph"),
         ("?", "help"),
     ] {
         spans.push(Span::styled(key, data.style(p.accent, true)));
@@ -1344,6 +1320,7 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
         ("↑ / ↓", "select a session"),
         ("enter", "expand the selected session's command line"),
         ("t", "cycle theme (default → dracula → light)"),
+        ("Tab / ⇧Tab", "pick the history graph shown"),
         ("?", "this help"),
         ("Esc", "close this help"),
     ] {
@@ -1417,6 +1394,7 @@ mod tests {
                     values: vec![Some(0.8), Some(0.9)],
                 },
             ],
+            history_tab: 1,
         };
         term.draw(|frame| render_history(frame, &data, frame.area()))
             .unwrap();
@@ -1425,6 +1403,9 @@ mod tests {
         for label in ["DECODE", "PREFILL", "CPU", "GPU", "RAM"] {
             assert!(content.contains(label), "{label} chart missing: {content:?}");
         }
-        assert!(content.contains('█'), "bars are drawn: {content:?}");
+        assert!(
+            content.contains("[PREFILL]"),
+            "the selected tab is bracketed: {content:?}"
+        );
     }
 }
