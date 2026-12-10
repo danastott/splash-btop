@@ -9,6 +9,10 @@ pub struct Sample {
     pub gpu: Option<f64>,
     pub cpu: Option<f64>,
     pub ram: Option<f64>,
+    pub ttft_ms: Option<f64>,
+    pub itl_ms: Option<f64>,
+    pub queue: Option<f64>,
+    pub mem_frac: Option<f64>,
 }
 
 pub struct History {

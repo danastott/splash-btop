@@ -95,6 +95,10 @@ pub enum SeriesKind {
     Load,
     /// A 0...1 hit rate — higher is better, so never colored as load.
     Hit,
+    /// A latency in ms — lower is better; colored by window position.
+    Time,
+    /// A count (queue depth) — colored by window position.
+    Count,
 }
 
 pub struct SeriesView {
@@ -102,6 +106,9 @@ pub struct SeriesView {
     pub kind: SeriesKind,
     pub values: Vec<Option<f64>>,
 }
+
+/// The series the HISTORY strip tabs through, in order.
+pub const HISTORY_SERIES: usize = 10;
 
 impl UiData<'_> {
     fn style(&self, fg: Color, bold: bool) -> Style {
@@ -1353,18 +1360,20 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
     if let Some(v) = data.history[sel].values.last().copied().flatten() {
         let now = match data.history[sel].kind {
             SeriesKind::Speed => format!("{} tok/s", formatters::int(Some(v))),
+            SeriesKind::Time => format!("{:.1} ms", v),
+            SeriesKind::Count => formatters::int(Some(v)),
             _ => formatters::percent(Some(v)),
         };
+        let pk = data
+            .history[sel]
+            .values
+            .iter()
+            .filter_map(|v| *v)
+            .fold(0.0f64, f64::max);
         let peak = match data.history[sel].kind {
-            SeriesKind::Speed => {
-                let pk = data
-                    .history[sel]
-                    .values
-                    .iter()
-                    .filter_map(|v| *v)
-                    .fold(0.0f64, f64::max);
-                format!(" · peak {}/s", formatters::int(Some(pk)))
-            }
+            SeriesKind::Speed => format!(" · peak {}/s", formatters::int(Some(pk))),
+            SeriesKind::Time => format!(" · peak {:.1} ms", pk),
+            SeriesKind::Count => format!(" · peak {}", formatters::int(Some(pk))),
             _ => String::new(),
         };
         head.push(Span::styled(
@@ -1390,7 +1399,7 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
         // Speed autoscales to the window's own range: a steady decode
         // with a few percent of jitter would otherwise round to a
         // solid block against a zero-based max.
-        SeriesKind::Speed => {
+        SeriesKind::Speed | SeriesKind::Time | SeriesKind::Count => {
             let mut lo = f64::INFINITY;
             let mut hi = f64::NEG_INFINITY;
             for v in values.iter().filter_map(|v| *v) {
@@ -1414,6 +1423,7 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
         } else {
             (((v - lo) / span) * bar_h as f64).round() as usize
         };
+        let rel = if span > 0.0 { (v - lo) / span } else { 0.5 };
         let color = match series.kind {
             SeriesKind::Speed => speed_color(p, *v),
             SeriesKind::Hit => {
@@ -1425,6 +1435,9 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
                     p.crit
                 }
             }
+            // Latency and queue depth: higher is worse, so color by
+            // position in the window, not by an absolute band.
+            SeriesKind::Time | SeriesKind::Count => data.level_color(rel),
             SeriesKind::Load => data.level_color(*v),
         };
         let style = data.style(color, false);

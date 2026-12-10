@@ -306,6 +306,18 @@ impl App {
             gpu: self.usage.gpu,
             cpu: self.usage.cpu,
             ram: self.usage.ram(),
+            ttft_ms: doc.and_then(|d| d.ttft_p50_ms()),
+            itl_ms: doc.and_then(|d| d.itl_p50_ms()),
+            queue: doc.and_then(|d| d.queued()).map(|v| v as f64),
+            mem_frac: doc.and_then(|d| {
+                let charged = d.charged_bytes()?;
+                let limit = d.memory_limit_bytes()?;
+                if limit > 0 {
+                    Some((charged as f64 / limit as f64).clamp(0.0, 1.0))
+                } else {
+                    None
+                }
+            }),
         });
 
         // 5. The snapshot the TUI and --json render from.
@@ -371,6 +383,26 @@ impl App {
                     label: "CACHE",
                     kind: SeriesKind::Hit,
                     values: self.history.values(|s| s.cache_hit),
+                },
+                SeriesView {
+                    label: "TTFT",
+                    kind: SeriesKind::Time,
+                    values: self.history.values(|s| s.ttft_ms),
+                },
+                SeriesView {
+                    label: "ITL",
+                    kind: SeriesKind::Time,
+                    values: self.history.values(|s| s.itl_ms),
+                },
+                SeriesView {
+                    label: "QUEUE",
+                    kind: SeriesKind::Count,
+                    values: self.history.values(|s| s.queue),
+                },
+                SeriesView {
+                    label: "MEM",
+                    kind: SeriesKind::Load,
+                    values: self.history.values(|s| s.mem_frac),
                 },
             ],
             history_tab: self.history_tab,
@@ -472,12 +504,15 @@ impl App {
                                 needs_draw = true;
                             }
                             KeyCode::Tab => {
-                                // Six series, see ui_data's history vec.
-                                self.history_tab = (self.history_tab + 1) % 6;
+                                // Ten series, see ui_data's history vec.
+                                self.history_tab =
+                                    (self.history_tab + 1) % ui::HISTORY_SERIES;
                                 needs_draw = true;
                             }
                             KeyCode::BackTab => {
-                                self.history_tab = (self.history_tab + 5) % 6;
+                                self.history_tab = (self.history_tab
+                                    + ui::HISTORY_SERIES - 1)
+                                    % ui::HISTORY_SERIES;
                                 needs_draw = true;
                             }
                             KeyCode::Char('?') => {
