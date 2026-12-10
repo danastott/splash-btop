@@ -196,8 +196,8 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         Section { sticky: 80, display: 2, height: requests_h },
         Section { sticky: 60, display: 3, height: events_h },
         Section { sticky: 55, display: 4, height: harness_h },
-        Section { sticky: 50, display: 5, height: system_h },
-        Section { sticky: 48, display: 6, height: history_h },
+        Section { sticky: 83, display: 5, height: system_h },
+        Section { sticky: 84, display: 6, height: history_h },
     ];
     sections.retain(|s| s.height > 0);
 
