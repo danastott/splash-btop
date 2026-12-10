@@ -1856,7 +1856,7 @@ mod tests {
         let doc = StatusDoc::parse(
             br#"{"metrics":{"ttft_ms":{"p50":2.4,"p95":258000.0},"itl_ms":{"p50":7.7,"p95":21.7}},
                  "scheduler":{"queued":0,"prefill":0,"decode":0,"waiting_resources":0},
-                 "http":{"requests":{"active":0,"capacity":32}}}"#,
+                 "http":{"requests":{"active":0,"capacity":32},"connections":{"active":1,"capacity":96}}}"#,
         )
         .unwrap();
         let mut snap = Snapshot::default();
