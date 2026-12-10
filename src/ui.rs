@@ -150,23 +150,17 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
     // Section heights. Widgets clip to their area anyway; these only drive
     // the keep/drop decision.
     let server_h = if data.snap.status.is_some() {
-        // Below 104 columns the scheduler stacks under throughput.
-        11 + usize::from(area.width < 104)
+        // Columns only; the cache line is its own section now.
+        9 + usize::from(area.width < 104)
     } else if data.snap.fetch_error.is_some() {
         2
     } else {
         0
     };
-    let active_count = data
-        .snap
-        .status
-        .as_ref()
-        .map(|d| d.active_requests().len())
-        .unwrap_or(0);
     let requests_h = 1
-        + active_count.min(6)
+        + 6
         + if !data.snap.log_finished.is_empty() {
-            1 + data.snap.log_finished.len().min(4)
+            5
         } else {
             1
         }
@@ -179,6 +173,9 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
     let harness_h = harness_height(data, area.width as usize);
     let system_h = 2;
     let history_h = 4;
+    // The cache line is its own section now, after the live graph and
+    // the history chart.
+    let cache_h = if data.snap.status.is_some() { 1 } else { 0 };
     let sessions_wanted = data.snap.sessions.len().min(12) + 2
         + if data.expanded && !data.snap.sessions.is_empty() {
             1
@@ -196,12 +193,13 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
     }
     let mut sections = vec![
         Section { sticky: 85, display: 0, height: server_h, fallback: 0 },
-        Section { sticky: 95, display: 1, height: sessions_wanted, fallback: 0 },
-        Section { sticky: 80, display: 2, height: requests_h, fallback: 2 },
-        Section { sticky: 60, display: 3, height: events_h, fallback: 0 },
-        Section { sticky: 55, display: 4, height: harness_h, fallback: 0 },
-        Section { sticky: 83, display: 5, height: system_h, fallback: 0 },
-        Section { sticky: 84, display: 6, height: history_h, fallback: 0 },
+        Section { sticky: 84, display: 1, height: system_h, fallback: 0 },
+        Section { sticky: 83, display: 2, height: history_h, fallback: 0 },
+        Section { sticky: 70, display: 3, height: cache_h, fallback: 0 },
+        Section { sticky: 95, display: 4, height: sessions_wanted, fallback: 0 },
+        Section { sticky: 80, display: 5, height: requests_h, fallback: 2 },
+        Section { sticky: 60, display: 6, height: events_h, fallback: 0 },
+        Section { sticky: 55, display: 7, height: harness_h, fallback: 0 },
     ];
     sections.retain(|s| s.height > 0);
 
@@ -223,6 +221,13 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
     }
     sections.retain(|s| kept_sticky.contains(&s.sticky));
     sections.sort_by_key(|s| s.display);
+    // The chart absorbs whatever budget the kept sections leave, so tall
+    // terminals grow the graph instead of leaving a blank band above the
+    // footer.
+    let leftover = budget.max(0) as usize;
+    if let Some(h) = sections.iter_mut().find(|s| s.display == 2) {
+        h.height += leftover;
+    }
 
     let mut constraints: Vec<Constraint> = vec![Constraint::Length(2)];
     for s in &sections {
@@ -237,12 +242,13 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         let section_area = layout[idx + 1];
         match s.display {
             0 => render_server(frame, data, section_area),
-            1 => render_sessions(frame, data, section_area),
-            2 => render_requests(frame, data, section_area),
-            3 => render_events(frame, data, section_area),
-            4 => render_harness(frame, data, section_area),
-            5 => render_system(frame, data, section_area),
-            6 => render_history(frame, data, section_area),
+            1 => render_system(frame, data, section_area),
+            2 => render_history(frame, data, section_area),
+            3 => render_cache(frame, data, section_area),
+            4 => render_sessions(frame, data, section_area),
+            5 => render_requests(frame, data, section_area),
+            6 => render_events(frame, data, section_area),
+            7 => render_harness(frame, data, section_area),
             _ => {}
         }
     }
@@ -448,11 +454,18 @@ fn render_server(frame: &mut Frame, data: &UiData, area: Rect) {
             lines.push(line);
         }
     }
-    lines.push(Line::raw(""));
-    if let Some(cache) = cache_line(data, doc, w) {
-        lines.push(cache);
-    }
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// The cache & disk line, its own section now that the live graph and
+/// the history chart sit between the server columns and the cache.
+fn render_cache(frame: &mut Frame, data: &UiData, area: Rect) {
+    let Some(doc) = &data.snap.status else {
+        return;
+    };
+    if let Some(line) = cache_line(data, doc, area.width as usize) {
+        frame.render_widget(Paragraph::new(line), area);
+    }
 }
 
 /// One-line scheduler summary for widths too narrow for the column.
