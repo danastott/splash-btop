@@ -322,18 +322,20 @@ pub fn scan(
         }
     }
 
-    // Connected sessions first, then catalog order, then pid.
-    let order = |h: &&Harness| {
-        HARNESS_CATALOG
-            .iter()
-            .position(|x| x.id == h.id)
-            .unwrap_or(99)
-    };
+    // Only sessions pointed at a splash server: this tool watches one
+    // instance, and agents on cloud models are noise.
+    sessions.retain(|s| s.connected());
+    // Catalog order, then pid.
     sessions.sort_by(|a, b| {
-        b.connected()
-            .cmp(&a.connected())
-            .then(order(&a.harness).cmp(&order(&b.harness)))
-            .then(a.pid.cmp(&b.pid))
+        let oa = HARNESS_CATALOG
+            .iter()
+            .position(|x| x.id == a.harness.id)
+            .unwrap_or(99);
+        let ob = HARNESS_CATALOG
+            .iter()
+            .position(|x| x.id == b.harness.id)
+            .unwrap_or(99);
+        oa.cmp(&ob).then(a.pid.cmp(&b.pid))
     });
     sessions
 }

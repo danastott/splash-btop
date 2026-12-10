@@ -8,8 +8,8 @@ connected to it.
 It finds the running splash server the same way
 [Splash Menu Bar](https://github.com/danastott/splashmenubar) does
 (serve records, process scan, port list), reads its `GET /status`,
-lists the coding-agent processes running on this machine and marks the
-ones pointed at the server, tails the server log for finished requests
+lists the coding-agent sessions pointed at that server, tails the
+server log for finished requests
 when one exists, and samples CPU/GPU/memory — all read-only: no keys,
 no changes to your server or harness configuration.
 
@@ -60,6 +60,8 @@ splash-btop --no-color
 | `enter` | expand the selected session's command line |
 | `t` | cycle theme (saved to the config) |
 | `Tab` / `Shift-Tab` | pick which history graph the bars show |
+| `1` / `2` / `3` | focus the server / sessions / requests pane |
+| `0` | back to every panel |
 | `?` / `Esc` | help |
 
 ### Panels
@@ -73,12 +75,12 @@ splash-btop --no-color
 - **Metal memory** — the governor's charged bytes against its limit with
   a gauge, allocated/peak, KV pages, recurrent-state entries.
 - **Cache & disk** — prefix-cache hit rates, SSD cache use, write gating.
-- **Sessions** — every coding-agent process on the machine (the catalog
-  Splash Menu Bar knows: Claude Code, Codex, pi, omp, Hermes, OpenCode,
-  Copilot, Droid, Grok, Kilo, Kimi, Mastra Code, Qwen Code), marked with
-  how it connects to this server (`ANTHROPIC_BASE_URL`, a
-  `model_providers.splash` override, `--provider splash`, …), with its
-  working directory and git branch.
+- **Sessions** — only the coding-agent sessions pointed at this server
+  (the catalog Splash Menu Bar knows: Claude Code, Codex, pi, omp,
+  Hermes, OpenCode, Copilot, Droid, Grok, Kilo, Kimi, Mastra Code,
+  Qwen Code), with its CPU, memory, connection marker, working
+  directory and git branch; agents on cloud models are not this tool's
+  business.
 - **Requests** — live in-flight requests from `/status` (tokens, phase,
   age), finished requests from the server log when one exists, and the
   lifetime counters.

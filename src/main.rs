@@ -147,6 +147,7 @@ struct App {
     sysmon: SysMon,
     history: History,
     history_tab: usize,
+    focus: u8,
     logtail: RequestLog,
     server: Option<Discovered>,
     models: Vec<ModelInfo>,
@@ -202,6 +203,7 @@ impl App {
             sysmon: SysMon::new(),
             history: History::new(120),
             history_tab: 0,
+            focus: 0,
             logtail,
             server: None,
             models: Vec::new(),
@@ -406,6 +408,7 @@ impl App {
                 },
             ],
             history_tab: self.history_tab,
+            focus: self.focus,
         }
     }
 
@@ -513,6 +516,22 @@ impl App {
                                 self.history_tab = (self.history_tab
                                     + ui::HISTORY_SERIES - 1)
                                     % ui::HISTORY_SERIES;
+                                needs_draw = true;
+                            }
+                            KeyCode::Char('1') => {
+                                self.focus = 1;
+                                needs_draw = true;
+                            }
+                            KeyCode::Char('2') => {
+                                self.focus = 2;
+                                needs_draw = true;
+                            }
+                            KeyCode::Char('3') => {
+                                self.focus = 3;
+                                needs_draw = true;
+                            }
+                            KeyCode::Char('0') => {
+                                self.focus = 0;
                                 needs_draw = true;
                             }
                             KeyCode::Char('?') => {

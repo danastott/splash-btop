@@ -84,6 +84,7 @@ pub struct UiData<'a> {
     pub attempts: &'a [Attempt],
     pub history: Vec<SeriesView>,
     pub history_tab: usize,
+    pub focus: u8,
 }
 
 /// One sparkline series in the HISTORY panel.
@@ -154,6 +155,31 @@ pub fn render(frame: &mut Frame, data: &UiData) {
 // MARK: - Main frame
 
 fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
+    // Focus mode (1/2/3): one pane at a time; header and footer stay.
+    if data.focus != 0 {
+        render_header(frame, data, Rect { height: 2, ..area });
+        let band = Rect {
+            y: area.y + 2,
+            height: area.height.saturating_sub(3),
+            ..area
+        };
+        match data.focus {
+            1 => render_server(frame, data, band),
+            2 => render_sessions(frame, data, band),
+            3 => render_requests(frame, data, band),
+            _ => {}
+        }
+        render_footer(
+            frame,
+            data,
+            Rect {
+                y: area.y + area.height - 1,
+                height: 1,
+                ..area
+            },
+        );
+        return;
+    }
     // Section heights. Widgets clip to their area anyway; these only drive
     // the keep/drop decision.
     let server_h = if data.snap.status.is_some() {
@@ -189,6 +215,67 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         } else {
             0
         };
+
+    // Two-column dashboard at wide widths: server metrics left,
+    // sessions+requests right, system+history across the bottom with
+    // the history chart absorbing the leftover height.
+    if area.width >= 140 {
+        let left_used = server_h + cache_h;
+        let mid = (area.height as usize).saturating_sub(3);
+        let requests_h2 = requests_h.min(mid.saturating_sub(sessions_wanted));
+        let right_used = sessions_wanted + requests_h2;
+        let leftover = mid.saturating_sub(left_used.max(right_used));
+        let bottom_h = system_h + history_h + leftover;
+        let cols = Rect {
+            y: area.y + 2,
+            height: (area.height as usize).saturating_sub(3 + bottom_h) as u16,
+            ..area
+        };
+        let col_rects = Layout::horizontal([
+            Constraint::Length((area.width / 2) as u16),
+            Constraint::Min(0),
+        ])
+        .split(cols);
+        let left_rects = Layout::vertical([
+            Constraint::Length(server_h as u16),
+            Constraint::Length(cache_h as u16),
+            Constraint::Min(0),
+        ])
+        .split(col_rects[0]);
+        let right_rects = Layout::vertical([
+            Constraint::Length(sessions_wanted as u16),
+            Constraint::Length(requests_h2 as u16),
+            Constraint::Min(0),
+        ])
+        .split(col_rects[1]);
+        let bottom_area = Rect {
+            y: area.y + area.height - 1 - bottom_h as u16,
+            height: bottom_h as u16,
+            ..area
+        };
+        let bottom_rects = Layout::vertical([
+            Constraint::Length(system_h as u16),
+            Constraint::Min(0),
+        ])
+        .split(bottom_area);
+        render_header(frame, data, Rect { height: 2, ..area });
+        render_server(frame, data, left_rects[0]);
+        render_cache(frame, data, left_rects[1]);
+        render_sessions(frame, data, right_rects[0]);
+        render_requests(frame, data, right_rects[1]);
+        render_system(frame, data, bottom_rects[0]);
+        render_history(frame, data, bottom_rects[1]);
+        render_footer(
+            frame,
+            data,
+            Rect {
+                y: area.y + area.height - 1,
+                height: 1,
+                ..area
+            },
+        );
+        return;
+    }
 
     struct Section {
         sticky: i64,
@@ -815,16 +902,10 @@ fn cache_line<'a>(data: &UiData, doc: &StatusDoc, width: usize) -> Option<Line<'
 fn render_sessions(frame: &mut Frame, data: &UiData, area: Rect) {
     let p = data.theme;
     let sessions = &data.snap.sessions;
-    let connected = sessions.iter().filter(|s| s.connected()).count();
-
     let title = Line::from(vec![
         Span::styled("SESSIONS", data.style(p.label, true)),
         Span::styled(
-            format!(
-                "  {} running · {} on this server",
-                sessions.len(),
-                connected
-            ),
+            format!("  {} on this server", sessions.len()),
             data.style(p.muted, false),
         ),
     ]);
@@ -849,7 +930,7 @@ fn render_sessions(frame: &mut Frame, data: &UiData, area: Rect) {
 
     if sessions.is_empty() {
         let hint = Line::from(Span::styled(
-            "  no harness processes — start one with:  splash claude · splash codex · splash opencode",
+            "  no sessions connected to this server — point one at splash:  splash claude · splash codex · splash opencode",
             data.style(p.muted, false),
         ));
         frame.render_widget(Paragraph::new(hint), table_area);
@@ -1081,6 +1162,14 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
         return;
     }
 
+    // Splash Menu Bar's ETA: remaining prompt tokens over the live
+    // prefill batch rate, falling back to the server's prefill rate.
+    let prefill_rate = data.snap.status.as_ref().and_then(|d| {
+        d.current_prefill_tps()
+            .or(d.prefill_tps())
+            .filter(|v| *v > 0.0)
+    });
+
     for r in active.iter().take(6) {
         // Prefill progress first: while a request prefills its generated
         // count is zero and useless; processed/total prompt tokens are
@@ -1108,7 +1197,18 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
         } else {
             format!(" · {}", r.priority)
         };
-        let gen = format!("{progress}{priority}");
+        let eta = match (r.phase.as_str(), prefill_rate) {
+            ("prefill", Some(rate)) if r.prompt_tokens > 0 => {
+                let remaining = (r.prompt_tokens - r.prompt_processed) as f64;
+                if remaining > 0.0 {
+                    format!(" · eta {}", formatters::duration(remaining / rate))
+                } else {
+                    String::new()
+                }
+            }
+            _ => String::new(),
+        };
+        let gen = format!("{progress}{priority}{eta}");
         lines.push(Line::from(vec![
             Span::styled(
                 format!("#{}      ", r.id),
@@ -1599,6 +1699,8 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
         ("enter", "expand the selected session's command line"),
         ("t", "cycle theme (default → dracula → light)"),
         ("Tab / ⇧Tab", "pick the history graph shown"),
+        ("1 / 2 / 3", "focus the server / sessions / requests pane"),
+        ("0", "show every panel again"),
         ("?", "this help"),
         ("Esc", "close this help"),
     ] {
@@ -1679,6 +1781,7 @@ mod tests {
                 },
             ],
             history_tab: 1,
+            focus: 0,
         };
         term.draw(|frame| render_history(frame, &data, frame.area()))
             .unwrap();
@@ -1717,6 +1820,7 @@ mod tests {
                 SeriesView { label: "CACHE", kind: SeriesKind::Hit, values: vec![Some(0.99)] },
             ],
             history_tab: 0,
+            focus: 0,
         };
         term.draw(|frame| render_system(frame, &data, frame.area()))
             .unwrap();
