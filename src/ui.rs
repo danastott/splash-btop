@@ -1066,6 +1066,26 @@ fn render_system(frame: &mut Frame, data: &UiData, area: Rect) {
         )),
         None => spans.push(Span::styled("cpu —", data.style(p.muted, false))),
     }
+    if let Some(doc) = &data.snap.status {
+        if let Some(v) = doc.decode_tps() {
+            spans.push(Span::styled(
+                format!(" · dec {}", formatters::int(Some(v))),
+                data.style(p.accent, false),
+            ));
+        }
+        if let Some(v) = doc.prefill_tps() {
+            spans.push(Span::styled(
+                format!(" · pre {}", formatters::int(Some(v))),
+                data.style(p.ok, false),
+            ));
+        }
+    }
+    if let Some(gpu) = data.snap.usage.gpu {
+        spans.push(Span::styled(
+            format!(" · gpu {}", formatters::percent(Some(gpu))),
+            data.style(data.level_color(gpu), false),
+        ));
+    }
     if let (Some(used), Some(total)) = (data.snap.usage.memory_used, data.snap.usage.memory_total)
     {
         if total > 0 {
@@ -1153,19 +1173,35 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
     let cols = area.width as usize;
     let values: Vec<Option<f64>> =
         series.values.iter().rev().take(cols).rev().cloned().collect();
-    let max_v = match series.kind {
-        SeriesKind::Load | SeriesKind::Hit => 1.0,
+    let (lo, hi) = match series.kind {
+        SeriesKind::Load | SeriesKind::Hit => (0.0, 1.0),
+        // Speed autoscales to the window's own range: a steady decode
+        // with a few percent of jitter would otherwise round to a
+        // solid block against a zero-based max.
         SeriesKind::Speed => {
-            values.iter().filter_map(|v| *v).fold(0.0f64, f64::max)
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for v in values.iter().filter_map(|v| *v) {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            if hi == f64::NEG_INFINITY {
+                return;
+            }
+            (lo, hi)
         }
     };
-    if max_v <= 0.0 {
-        return;
-    }
+    let span = hi - lo;
     let buf = frame.buffer_mut();
     for (x, v) in values.iter().enumerate() {
         let Some(v) = v else { continue };
-        let height = ((*v / max_v) * bar_h as f64).round() as usize;
+        // A perfectly steady series draws a flat mid-height band —
+        // "unchanged", not "full".
+        let height = if span <= 0.0 {
+            (bar_h / 2).max(1)
+        } else {
+            (((v - lo) / span) * bar_h as f64).round() as usize
+        };
         for row in 0..height.min(bar_h) {
             let frac = (row + 1) as f64 / bar_h as f64;
             let style = data.style(data.level_color(frac), false);
