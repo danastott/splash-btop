@@ -35,7 +35,7 @@ pub const THEMES: &[Palette] = &[
         ok: Color::Rgb(0x9E, 0xCE, 0x6A),
         warn: Color::Rgb(0xE0, 0xAF, 0x68),
         crit: Color::Rgb(0xF7, 0x76, 0x8E),
-        muted: Color::Rgb(0x56, 0x5F, 0x89),
+        muted: Color::Rgb(0x8A, 0x93, 0xB8),
         label: Color::Rgb(0x7A, 0xA2, 0xF7),
         selected_bg: Color::Rgb(0x29, 0x2E, 0x42),
     },
@@ -908,13 +908,7 @@ fn render_sessions(frame: &mut Frame, data: &UiData, area: Rect) {
             };
             let connection = match &s.marker {
                 Some(marker) => {
-                    // URL markers already carry their port; provider flags
-                    // and model markers do not.
-                    let port_text = match (s.port, marker.contains(':')) {
-                        (Some(port), false) => format!(":{port}"),
-                        _ => String::new(),
-                    };
-                    ellipsize(&format!("→ {marker}{port_text}"), conn_w.saturating_sub(1))
+                    ellipsize(&format!("→ {marker}"), conn_w.saturating_sub(1))
                 }
                 None => "— not connected".to_string(),
             };
@@ -1088,15 +1082,33 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
     }
 
     for r in active.iter().take(6) {
-        let gen = if r.max_new_tokens > 0 {
+        // Prefill progress first: while a request prefills its generated
+        // count is zero and useless; processed/total prompt tokens are
+        // the signal that matters. A non-normal priority rides along.
+        let progress = if r.phase == "prefill" && r.prompt_tokens > 0 {
+            format!(
+                " · pre {}/{}",
+                formatters::tokens(Some(r.prompt_processed as f64)),
+                formatters::tokens(Some(r.prompt_tokens as f64)),
+            )
+        } else if r.max_new_tokens > 0 {
             format!(
                 " · gen {}/{}",
                 formatters::tokens(Some(r.generated_tokens as f64)),
-                formatters::tokens(Some(r.max_new_tokens as f64))
+                formatters::tokens(Some(r.max_new_tokens as f64)),
             )
         } else {
-            format!(" · gen {}", formatters::tokens(Some(r.generated_tokens as f64)))
+            format!(
+                " · gen {}",
+                formatters::tokens(Some(r.generated_tokens as f64))
+            )
         };
+        let priority = if r.priority == "normal" {
+            String::new()
+        } else {
+            format!(" · {}", r.priority)
+        };
+        let gen = format!("{progress}{priority}");
         lines.push(Line::from(vec![
             Span::styled(
                 format!("#{}      ", r.id),
@@ -1601,6 +1613,12 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
         "(/status), the coding-agent sessions connected to it, and the",
         "requests flowing through. Read-only — it never changes your",
         "server or harness configuration.",
+        "",
+        "harness config: ● here · ○ elsewhere · – not configured ·",
+        "! unreadable. History tabs: DECODE/PREFILL are the live batch",
+        "speed while the phase runs (the server block shows averages);",
+        "TTFT/ITL are ms; QUEUE is depth; MEM is charged Metal memory;",
+        "newest sample sits at the right edge of the chart.",
         "",
         "discovery: --port, $SPLASH_PORT, splash's serve-<port>.json",
         "records, running splash server processes, then common ports.",

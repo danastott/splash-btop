@@ -103,7 +103,10 @@ fn split_n_fields(line: &str, n: usize) -> Vec<&str> {
 /// names when it carries one. Priority: a base URL on the watched port,
 /// then a splash-<port> provider name for that port, then splash's
 /// provider flags, then a Hermes profile path, then the served model's id,
-/// then SPLASH_API_KEY.
+/// then SPLASH_API_KEY. Markers come back in canonical display form —
+/// `127.0.0.1:8000`, `splash-8000`, `provider splash`, `model`,
+/// `SPLASH_API_KEY` — so the table shows one consistent vocabulary; the
+/// raw command line stays in the expanded session view.
 ///
 /// Base URLs count only on the watched server's port: another local
 /// service (Ollama on 11434, say) is not a splash connection. With no
@@ -136,7 +139,7 @@ pub fn find_marker(
             let boundary_ok = !flag.starts_with("--provider")
                 || !text[after..].starts_with(|c: char| c.is_ascii_digit() || c == '-');
             if boundary_ok {
-                return Some((flag.trim().to_string(), target_port));
+                return Some(("provider splash".to_string(), target_port));
             }
             from = after;
         }
@@ -148,7 +151,7 @@ pub fn find_marker(
     }
     if let Some(model) = target_model {
         if text.contains(model) {
-            return Some((format!("model {model}"), target_port));
+            return Some(("model".to_string(), target_port));
         }
     }
     if text.contains("SPLASH_API_KEY=") {
@@ -477,7 +480,7 @@ mod tests {
         assert_eq!(marker, "127.0.0.1:8000"); // the URL marker wins
 
         let (marker, port) = find_marker("hermes --provider splash --model x", Some(8000), None).unwrap();
-        assert_eq!(marker, "--provider splash");
+        assert_eq!(marker, "provider splash");
         assert_eq!(port, Some(8000));
 
         let (marker, _) = find_marker("HERMES_HOME=/Users/x/.hermes/profiles/splash-8081", Some(8081), None).unwrap();
@@ -490,7 +493,7 @@ mod tests {
         let (marker, port) =
             find_marker(&format!("hermes --provider custom --model {model}"), Some(8000), Some(model))
                 .unwrap();
-        assert!(marker.starts_with("model "));
+        assert_eq!(marker, "model");
         assert_eq!(port, Some(8000));
 
         let (marker, _) = find_marker("SPLASH_API_KEY=local codex", Some(8000), None).unwrap();
