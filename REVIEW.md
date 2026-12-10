@@ -12,7 +12,7 @@ The information architecture is right. A Splash monitor should read **server →
 
 The execution, however, breaks at the sizes people actually use:
 
-- At **80–100 columns**, columns collide, the scheduler silently disappears, and the dashboard drops live request data while keeping static configuration.
+- At **80 columns**, columns collide; below **96** the scheduler silently disappears; at **100** the dashboard drops live request data while keeping static configuration.
 - At **160 columns**, eight rows sit empty below the history chart.
 - At any size, lower panels **reflow vertically every second** as requests come and go.
 - The same words ("decode", "prefill") mean **two different rates** in two places.
