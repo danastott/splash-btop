@@ -284,10 +284,26 @@ fn harness_height(data: &UiData, width: usize) -> usize {
     1 + rows
 }
 
+/// Truncate to `w` columns with a trailing ellipsis, instead of letting
+/// the terminal hard-clip a cell mid-word.
+fn ellipsize(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if n <= w {
+        return s.to_string();
+    }
+    if w <= 1 {
+        return "…".to_string();
+    }
+    let mut out: String = s.chars().take(w - 1).collect();
+    out.push('…');
+    out
+}
+
 // MARK: - Header
 
 fn render_header(frame: &mut Frame, data: &UiData, area: Rect) {
     let p = data.theme;
+    let w = area.width as usize;
     let mut line1 = Line::default();
     line1.push_span(Span::styled(" splash-btop ", data.style(p.accent, true)));
     if let Some(port) = data.snap.port {
@@ -296,16 +312,20 @@ fn render_header(frame: &mut Frame, data: &UiData, area: Rect) {
             data.style(p.label, false),
         ));
         if let Some(pid) = data.snap.server_pid {
-            line1.push_span(Span::styled(
-                format!(" · pid {pid}"),
-                data.style(p.muted, false),
-            ));
+            if w >= 96 {
+                line1.push_span(Span::styled(
+                    format!(" · pid {pid}"),
+                    data.style(p.muted, false),
+                ));
+            }
         }
         if let Some(doc) = &data.snap.status {
-            line1.push_span(Span::styled(
-                format!(" · up {}", formatters::duration(doc.uptime_seconds())),
-                data.style(p.muted, false),
-            ));
+            if w >= 80 {
+                line1.push_span(Span::styled(
+                    format!(" · up {}", formatters::duration(doc.uptime_seconds())),
+                    data.style(p.muted, false),
+                ));
+            }
         }
     } else {
         line1.push_span(Span::styled("· no server", data.style(p.crit, true)));
@@ -313,33 +333,42 @@ fn render_header(frame: &mut Frame, data: &UiData, area: Rect) {
     let right = p.name.to_string();
     let used: usize = line1.iter().map(|s| s.width()).sum();
     let right_width: usize = right.chars().count();
-    if (area.width as usize) > used + right_width + 1 {
-        line1.push_span(Span::raw(" ".repeat(
-            area.width as usize - used - right_width,
-        )));
+    if w >= 72 && (w as usize) > used + right_width + 1 {
+        line1.push_span(Span::raw(" ".repeat(w - used - right_width)));
         line1.push_span(Span::styled(right, data.style(p.muted, false)));
     }
 
     let mut line2 = Line::default();
     if let Some(doc) = &data.snap.status {
+        let model = doc.served_model().unwrap_or("?");
+        let model_w = if w >= 96 {
+            w.saturating_sub(56)
+        } else if w >= 80 {
+            w.saturating_sub(34)
+        } else {
+            w.saturating_sub(14)
+        }
+        .max(8);
         line2.push_span(Span::styled(
-            format!(" {} ", doc.served_model().unwrap_or("?")),
+            format!(" {} ", ellipsize(model, model_w)),
             data.style(p.accent, true),
         ));
-        if let Some(ctx) = doc.maximum_context_tokens() {
-            line2.push_span(Span::styled(
-                format!("ctx {}", formatters::tokens(Some(ctx as f64))),
-                data.style(p.muted, false),
-            ));
-        }
-        let modalities = doc.input_modalities();
-        if !modalities.is_empty() {
-            line2.push_span(Span::styled(
-                format!(" · {}", modalities.join("+")),
-                data.style(p.muted, false),
-            ));
-        } else if doc.vision() == Some(true) {
-            line2.push_span(Span::styled(" · vision", data.style(p.muted, false)));
+        if w >= 96 {
+            if let Some(ctx) = doc.maximum_context_tokens() {
+                line2.push_span(Span::styled(
+                    format!("ctx {}", formatters::tokens(Some(ctx as f64))),
+                    data.style(p.muted, false),
+                ));
+            }
+            let modalities = doc.input_modalities();
+            if !modalities.is_empty() {
+                line2.push_span(Span::styled(
+                    format!(" · {}", modalities.join("+")),
+                    data.style(p.muted, false),
+                ));
+            } else if doc.vision() == Some(true) {
+                line2.push_span(Span::styled(" · vision", data.style(p.muted, false)));
+            }
         }
         line2.push_span(Span::raw("    "));
         let ready = doc.ready() == Some(true);
@@ -347,36 +376,38 @@ fn render_header(frame: &mut Frame, data: &UiData, area: Rect) {
             if ready { "ready" } else { "not ready" },
             data.style(if ready { p.ok } else { p.crit }, true),
         ));
-        if let Some(thermal) = doc.thermal_state() {
-            let color = match thermal {
-                "nominal" => p.ok,
-                "fair" | "serious" => p.warn,
-                _ => p.crit,
-            };
-            line2.push_span(Span::styled(
-                format!(" · thermal {thermal}"),
-                data.style(color, false),
-            ));
-        }
-        if let Some(pressure) = doc.memory_pressure() {
-            line2.push_span(Span::styled(
-                format!(" · pressure {pressure}"),
-                data.style(
-                    if pressure == "normal" { p.muted } else { p.warn },
-                    false,
-                ),
-            ));
-        }
-        if doc.weights_released() == Some(true) {
-            line2.push_span(Span::styled(
-                " · weights released (idle)",
-                data.style(p.warn, false),
-            ));
-        } else if doc.weights_restoring() == Some(true) {
-            line2.push_span(Span::styled(
-                " · restoring weights",
-                data.style(p.warn, false),
-            ));
+        if w >= 80 {
+            if let Some(thermal) = doc.thermal_state() {
+                let color = match thermal {
+                    "nominal" => p.ok,
+                    "fair" | "serious" => p.warn,
+                    _ => p.crit,
+                };
+                line2.push_span(Span::styled(
+                    format!(" · thermal {thermal}"),
+                    data.style(color, false),
+                ));
+            }
+            if let Some(pressure) = doc.memory_pressure() {
+                line2.push_span(Span::styled(
+                    format!(" · pressure {pressure}"),
+                    data.style(
+                        if pressure == "normal" { p.muted } else { p.warn },
+                        false,
+                    ),
+                ));
+            }
+            if doc.weights_released() == Some(true) {
+                line2.push_span(Span::styled(
+                    " · weights released (idle)",
+                    data.style(p.warn, false),
+                ));
+            } else if doc.weights_restoring() == Some(true) {
+                line2.push_span(Span::styled(
+                    " · restoring weights",
+                    data.style(p.warn, false),
+                ));
+            }
         }
     } else if let Some(err) = &data.snap.fetch_error {
         line2.push_span(Span::styled(
@@ -859,6 +890,15 @@ fn render_sessions(frame: &mut Frame, data: &UiData, area: Rect) {
         .iter()
         .enumerate()
         .map(|(_, s)| {
+            // Ellipsize to the column instead of hard-clipping.
+            let conn_w = if w >= 88 { 24 } else { w.saturating_sub(24) };
+            let dir_w = if w >= 104 {
+                w.saturating_sub(68)
+            } else if w >= 88 {
+                w.saturating_sub(58)
+            } else {
+                0
+            };
             let connection = match &s.marker {
                 Some(marker) => {
                     // URL markers already carry their port; provider flags
@@ -867,7 +907,7 @@ fn render_sessions(frame: &mut Frame, data: &UiData, area: Rect) {
                         (Some(port), false) => format!(":{port}"),
                         _ => String::new(),
                     };
-                    format!("→ {marker}{port_text}")
+                    ellipsize(&format!("→ {marker}{port_text}"), conn_w.saturating_sub(1))
                 }
                 None => "— not connected".to_string(),
             };
@@ -877,8 +917,22 @@ fn render_sessions(frame: &mut Frame, data: &UiData, area: Rect) {
                 data.style(p.muted, false)
             };
             let directory = match (&s.cwd, &s.branch) {
-                (Some(cwd), Some(branch)) => format!("{}  {branch}", shorten_home(cwd)),
-                (Some(cwd), None) => shorten_home(cwd),
+                (Some(cwd), Some(branch)) => {
+                    let text = format!("{}  {branch}", shorten_home(cwd));
+                    if dir_w > 0 {
+                        ellipsize(&text, dir_w.saturating_sub(1))
+                    } else {
+                        text
+                    }
+                }
+                (Some(cwd), None) => {
+                    let text = shorten_home(cwd);
+                    if dir_w > 0 {
+                        ellipsize(&text, dir_w.saturating_sub(1))
+                    } else {
+                        text
+                    }
+                }
                 _ => String::new(),
             };
             let elapsed: String = s.elapsed.chars().take(10).collect();
@@ -1386,22 +1440,42 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
 fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
     let p = data.theme;
     let mut spans: Vec<Span> = Vec::new();
-    for (key, action) in [
-        ("q", "quit"),
-        ("r", "refresh"),
-        ("↑/↓", "select"),
-        ("enter", "expand"),
-        ("t", "theme"),
-        ("tab", "graph"),
-        ("?", "help"),
-    ] {
+    let w = area.width as usize;
+    // Key hints have priority tiers: the escape hatch and refresh stay,
+    // the rest live in the help overlay.
+    let keys: Vec<(&str, &str)> = if w >= 100 {
+        vec![
+            ("q", "quit"),
+            ("r", "refresh"),
+            ("↑/↓", "select"),
+            ("enter", "expand"),
+            ("t", "theme"),
+            ("tab", "graph"),
+            ("?", "help"),
+        ]
+    } else if w >= 80 {
+        vec![
+            ("q", "quit"),
+            ("r", "refresh"),
+            ("↑/↓", "select"),
+            ("?", "help"),
+        ]
+    } else {
+        vec![("q", "quit"), ("r", "refresh"), ("?", "help")]
+    };
+    for (key, action) in keys {
         spans.push(Span::styled(key, data.style(p.accent, true)));
         spans.push(Span::styled(format!(" {action}   "), data.style(p.muted, false)));
     }
     if data.snap.port.is_some() || data.snap.fetch_error.is_some() {
-        let mut right = format!("{}s", formatters::fixed(Some(data.interval), 1));
-        if let Some(source) = &data.snap.discovery_source {
-            right.push_str(&format!(" · {source}"));
+        let mut right = String::new();
+        if w >= 72 {
+            right.push_str(&format!("{}s", formatters::fixed(Some(data.interval), 1)));
+        }
+        if w >= 90 {
+            if let Some(source) = &data.snap.discovery_source {
+                right.push_str(&format!(" · {source}"));
+            }
         }
         if data.snap.fetch_error.is_some() {
             right.push_str(" · offline");
@@ -1413,7 +1487,7 @@ fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
         }
         let used: usize = spans.iter().map(|s| s.width()).sum();
         let right_width: usize = right.chars().count();
-        let gap = (area.width as usize).saturating_sub(used + right_width + 1);
+        let gap = w.saturating_sub(used + right_width + 1);
         if gap >= 1 {
             spans.push(Span::raw(" ".repeat(gap)));
             spans.push(Span::styled(right, data.style(p.muted, false)));
