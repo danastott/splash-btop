@@ -1850,7 +1850,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
-            color: false,
+            color: true,
             interval: 1.0,
             help: false,
             attempts: &[],
@@ -1873,7 +1873,7 @@ mod tests {
         // over a green bar renders as a black notch eating the bar.
         let dash = (0..40)
             .find_map(|x| {
-                let c = buffer[(x, 2)];
+                let c = &buffer[(x, 2)];
                 (c.symbol() == "─").then(|| c.clone())
             })
             .expect("a dash cell");
