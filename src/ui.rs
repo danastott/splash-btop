@@ -5,7 +5,7 @@
 
 use ratatui::{
     prelude::*,
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 
 use crate::discovery::Attempt;
@@ -359,7 +359,9 @@ fn render_live_charts(frame: &mut Frame, data: &UiData, area: Rect) {
     if area.height == 0 {
         return;
     }
-    let base = area.height / LIVE_SERIES.len() as u16;
+    // Never below one row: a gauge squeezed out of space still shows its
+    // label, so a cramped column degrades visibly instead of going blank.
+    let base = (area.height / LIVE_SERIES.len() as u16).max(1);
     let mut y = area.y;
     for (i, label) in LIVE_SERIES.iter().enumerate() {
         let remaining = area.y + area.height - y;
@@ -388,24 +390,18 @@ fn render_live_chart(frame: &mut Frame, data: &UiData, area: Rect, label: &str) 
     };
     let p = data.theme;
     let cur = series.values.last().copied().flatten();
+    // One color grammar with the chart: series_color owns the bands, the
+    // head row only picks the text. Time and count stay neutral here.
     let (text, color) = match (series.kind, cur) {
-        (SeriesKind::Speed, Some(v)) => (
-            format!("{} tok/s", formatters::int(Some(v))),
-            speed_color(p, v),
-        ),
-        (SeriesKind::Load, Some(v)) => (formatters::percent(Some(v)), data.level_color(v)),
-        (SeriesKind::Hit, Some(v)) => {
-            let color = if v >= 0.9 {
-                p.ok
-            } else if v >= 0.5 {
-                ORANGE
-            } else {
-                p.crit
-            };
-            (formatters::percent(Some(v)), color)
-        }
         (SeriesKind::Time, Some(v)) => (format!("{v:.1} ms"), p.label),
         (SeriesKind::Count, Some(v)) => (formatters::int(Some(v)), p.label),
+        (_, Some(v)) => (
+            match series.kind {
+                SeriesKind::Speed => format!("{} tok/s", formatters::int(Some(v))),
+                _ => formatters::percent(Some(v)),
+            },
+            data.series_color(series.kind, v, 0.0),
+        ),
         _ => ("—".to_string(), p.muted),
     };
     let head = Line::from(vec![
@@ -497,12 +493,14 @@ fn render_metrics_grid(frame: &mut Frame, data: &UiData, area: Rect) {
             height: area.height - row1_h,
             ..area
         };
+        // Cache and server take content-fit widths; requests keeps the
+        // leftover so its counters wrap in the widest column available.
         let cols = Layout::horizontal([
-            Constraint::Percentage(30),
+            Constraint::Length(30),
             Constraint::Length(2),
-            Constraint::Percentage(30),
+            Constraint::Length(38),
             Constraint::Length(2),
-            Constraint::Percentage(40),
+            Constraint::Min(0),
         ])
         .split(row2);
         render_cache(frame, data, cols[0]);
@@ -1277,7 +1275,10 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
             ));
         }
         lines.push(Line::from(summary));
-        frame.render_widget(Paragraph::new(lines), area);
+        frame.render_widget(
+            Paragraph::new(lines).wrap(Wrap { trim: true }),
+            area,
+        );
         return;
     }
 
@@ -1388,7 +1389,12 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
             ),
         ]));
     }
-    frame.render_widget(Paragraph::new(lines), area);
+    // Long counters and finished rows wrap inside the column instead of
+    // hard-clipping mid-word at its edge.
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }),
+        area,
+    );
 }
 
 fn log_request_line<'a>(data: &UiData, r: &LogRequest) -> Line<'a> {
@@ -1969,6 +1975,46 @@ mod tests {
                 (0..30).any(|y| row(y).contains(title)),
                 "{title} missing from the dashboard"
             );
+        }
+    }
+
+    /// A cramped gauge column degrades visibly: every gauge that still
+    /// fits shows its label instead of the stack going blank.
+    #[test]
+    fn test_live_charts_degrade_to_labels() {
+        let series = |label| SeriesView {
+            label,
+            kind: SeriesKind::Load,
+            values: vec![Some(0.5)],
+        };
+        let data = UiData {
+            snap: &Snapshot::default(),
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: vec![
+                series("DECODE"),
+                series("PREFILL"),
+                series("GPU"),
+                series("CPU"),
+                series("RAM"),
+                series("CACHE"),
+            ],
+            history_tab: 0,
+            focus: 0,
+        };
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(28, 5)).unwrap();
+        term.draw(|frame| {
+            render_live_charts(frame, &data, frame.area())
+        })
+        .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let content: String = buffer.content.iter().map(|c| c.symbol()).collect();
+        for label in ["DECODE", "PREFILL", "GPU", "CPU", "RAM"] {
+            assert!(content.contains(label), "{label} squeezed out");
         }
     }
 
