@@ -1490,6 +1490,36 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
             buf[pos] = cell;
         }
     }
+
+    // The average line: a dashed rule at the window mean with its value
+    // at the right edge, like splashmenubar's graph.
+    let count = values.iter().filter(|v| v.is_some()).count();
+    if count > 0 {
+        let avg = values.iter().filter_map(|v| *v).sum::<f64>() / count as f64;
+        let rel = if span > 0.0 { (avg - lo) / span } else { 0.5 };
+        let row = (rel * bar_h as f64).round() as usize;
+        let row = row.min(bar_h.saturating_sub(1));
+        let y = area.y + area.height - 1 - row as u16;
+        let dash_style = data.style(p.muted, false);
+        for x in (0..cols).step_by(2) {
+            let mut cell = ratatui::buffer::Cell::new("─");
+            cell.set_style(dash_style);
+            buf[(area.x + x as u16, y)] = cell;
+        }
+        let label = match series.kind {
+            SeriesKind::Speed => format!("avg {:.1}", avg),
+            SeriesKind::Time => format!("avg {:.1} ms", avg),
+            SeriesKind::Count => format!("avg {:.0}", avg),
+            _ => format!("avg {}", formatters::percent(Some(avg))),
+        };
+        let lx = cols.saturating_sub(label.chars().count() + 1);
+        buf.set_string(
+            area.x + lx as u16,
+            y,
+            &label,
+            data.style(p.muted, true),
+        );
+    }
 }
 
 fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
@@ -1803,5 +1833,36 @@ mod tests {
             (queued, queued, queued),
             "scheduler labels share one column start"
         );
+    }
+
+    /// The history chart draws the window average as a dashed rule with
+    /// its value at the right edge.
+    #[test]
+    fn test_history_draws_average_line() {
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 5)).unwrap();
+        let snap = Snapshot::default();
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: vec![SeriesView {
+                label: "DECODE",
+                kind: SeriesKind::Speed,
+                values: vec![Some(10.0), Some(20.0), Some(30.0)],
+            }],
+            history_tab: 0,
+            focus: 0,
+        };
+        term.draw(|frame| render_history(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        // Three samples, lo 10 hi 30: the mean 20 lands mid-height.
+        let row: String = (0..40).map(|x| buffer[(x, 2)].symbol()).collect();
+        assert!(row.contains('─'), "average rule missing: {row:?}");
+        assert!(row.contains("avg 20.0"), "average value missing: {row:?}");
     }
 }
