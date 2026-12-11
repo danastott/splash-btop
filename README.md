@@ -19,6 +19,27 @@ Built on Splash Menu Bar's domain logic (ported read-only pieces: the
 `/status` subset, the harness config readers, the request-log grammar,
 the system sampler) and abtop's top-style layout.
 
+## Screenshots
+
+The dashboard at a normal terminal size — live gauges stacked left,
+the selected history chart to their right, the metric panels in a grid
+below:
+
+![The dashboard: live gauges, history chart and metric grid](screenshots/dashboard.png)
+
+`Tab` cycles the chart through the ten series — the brackets show the
+selected one, here GPU:
+
+![The history chart on the GPU series](screenshots/history-gpu.png)
+
+`t` cycles the themes — dracula:
+
+![The dracula theme](screenshots/theme-dracula.png)
+
+and light:
+
+![The light theme](screenshots/theme-light.png)
+
 ## Requirements
 
 - macOS 13+ on Apple silicon (Splash's own floor)
