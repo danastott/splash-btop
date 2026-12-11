@@ -1,5 +1,6 @@
 # splash-btop
 
+[![CI](https://github.com/danastott/splash-btop/actions/workflows/ci.yml/badge.svg)](https://github.com/danastott/splash-btop/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](https://github.com/incoai/splash)
 
