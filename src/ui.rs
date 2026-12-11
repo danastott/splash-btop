@@ -1879,7 +1879,7 @@ mod tests {
             .expect("a dash cell");
         assert_eq!(
             dash.fg,
-            Some(THEMES[0].label),
+            THEMES[0].label,
             "the rule reads bright over bars"
         );
     }
