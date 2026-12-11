@@ -5,14 +5,14 @@
 
 use ratatui::{
     prelude::*,
-    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState},
+    widgets::{Block, Borders, Clear, Paragraph},
 };
 
 use crate::discovery::Attempt;
 use crate::formatters;
 use crate::harness::HarnessConfigState;
-use crate::logtail::LogRequest;
 use crate::procutil;
+use crate::logtail::LogRequest;
 use crate::snapshot::Snapshot;
 use crate::status::StatusDoc;
 
@@ -25,7 +25,6 @@ pub struct Palette {
     pub crit: Color,
     pub muted: Color,
     pub label: Color,
-    pub selected_bg: Color,
 }
 
 pub const THEMES: &[Palette] = &[
@@ -37,7 +36,6 @@ pub const THEMES: &[Palette] = &[
         crit: Color::Rgb(0xF7, 0x76, 0x8E),
         muted: Color::Rgb(0x8A, 0x93, 0xB8),
         label: Color::Rgb(0x7A, 0xA2, 0xF7),
-        selected_bg: Color::Rgb(0x29, 0x2E, 0x42),
     },
     Palette {
         name: "dracula",
@@ -47,7 +45,6 @@ pub const THEMES: &[Palette] = &[
         crit: Color::Rgb(0xFF, 0x55, 0x55),
         muted: Color::Rgb(0x62, 0x72, 0xA4),
         label: Color::Rgb(0x8B, 0xE9, 0xFD),
-        selected_bg: Color::Rgb(0x44, 0x47, 0x5A),
     },
     Palette {
         name: "light",
@@ -57,7 +54,6 @@ pub const THEMES: &[Palette] = &[
         crit: Color::Rgb(0xCF, 0x22, 0x2E),
         muted: Color::Rgb(0x57, 0x60, 0x6A),
         label: Color::Rgb(0x05, 0x50, 0xAE),
-        selected_bg: Color::Rgb(0xD8, 0xDE, 0xE4),
     },
 ];
 
@@ -78,8 +74,6 @@ pub struct UiData<'a> {
     pub theme: &'static Palette,
     pub color: bool,
     pub interval: f64,
-    pub selected: usize,
-    pub expanded: bool,
     pub help: bool,
     pub attempts: &'a [Attempt],
     pub history: Vec<SeriesView>,
@@ -165,8 +159,7 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         };
         match data.focus {
             1 => render_server(frame, data, band),
-            2 => render_sessions(frame, data, band),
-            3 => render_requests(frame, data, band),
+            2 => render_requests(frame, data, band),
             _ => {}
         }
         render_footer(
@@ -209,12 +202,9 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
     // The cache line is its own section now, after the live graph and
     // the history chart.
     let cache_h = if data.snap.status.is_some() { 1 } else { 0 };
-    let sessions_wanted = data.snap.sessions.len().min(12) + 2
-        + if data.expanded && !data.snap.sessions.is_empty() {
-            1
-        } else {
-            0
-        };
+    // The SERVER section: the server's own counters the TUI did not show
+    // before (ANE, SSD reads, loop health, weights) plus TODAY.
+    let server_x_h = if data.snap.status.is_some() { 6 } else { 0 };
 
     // Two-column dashboard at wide widths: server metrics left,
     // sessions+requests right, system+history across the bottom with
@@ -222,8 +212,8 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
     if area.width >= 140 {
         let left_used = server_h + cache_h;
         let mid = (area.height as usize).saturating_sub(3);
-        let requests_h2 = requests_h.min(mid.saturating_sub(sessions_wanted));
-        let right_used = sessions_wanted + requests_h2;
+        let requests_h2 = requests_h.min(mid);
+        let right_used = requests_h2 + server_x_h;
         let leftover = mid.saturating_sub(left_used.max(right_used));
         let bottom_h = system_h + history_h + leftover;
         let cols = Rect {
@@ -243,8 +233,8 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         ])
         .split(col_rects[0]);
         let right_rects = Layout::vertical([
-            Constraint::Length(sessions_wanted as u16),
             Constraint::Length(requests_h2 as u16),
+            Constraint::Length(server_x_h as u16),
             Constraint::Min(0),
         ])
         .split(col_rects[1]);
@@ -261,8 +251,8 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         render_header(frame, data, Rect { height: 2, ..area });
         render_server(frame, data, left_rects[0]);
         render_cache(frame, data, left_rects[1]);
-        render_sessions(frame, data, right_rects[0]);
-        render_requests(frame, data, right_rects[1]);
+        render_requests(frame, data, right_rects[0]);
+        render_server_extra(frame, data, right_rects[1]);
         render_system(frame, data, bottom_rects[0]);
         render_history(frame, data, bottom_rects[1]);
         render_footer(
@@ -290,10 +280,10 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         Section { sticky: 84, display: 1, height: system_h, fallback: 0 },
         Section { sticky: 83, display: 2, height: history_h, fallback: 0 },
         Section { sticky: 70, display: 3, height: cache_h, fallback: 0 },
-        Section { sticky: 95, display: 4, height: sessions_wanted, fallback: 0 },
-        Section { sticky: 80, display: 5, height: requests_h, fallback: 2 },
-        Section { sticky: 60, display: 6, height: events_h, fallback: 0 },
-        Section { sticky: 55, display: 7, height: harness_h, fallback: 0 },
+        Section { sticky: 80, display: 4, height: requests_h, fallback: 2 },
+        Section { sticky: 60, display: 5, height: events_h, fallback: 0 },
+        Section { sticky: 55, display: 6, height: harness_h, fallback: 0 },
+        Section { sticky: 62, display: 7, height: server_x_h, fallback: 0 },
     ];
     sections.retain(|s| s.height > 0);
 
@@ -339,10 +329,10 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
             1 => render_system(frame, data, section_area),
             2 => render_history(frame, data, section_area),
             3 => render_cache(frame, data, section_area),
-            4 => render_sessions(frame, data, section_area),
-            5 => render_requests(frame, data, section_area),
-            6 => render_events(frame, data, section_area),
-            7 => render_harness(frame, data, section_area),
+            4 => render_requests(frame, data, section_area),
+            5 => render_events(frame, data, section_area),
+            6 => render_harness(frame, data, section_area),
+            7 => render_server_extra(frame, data, section_area),
             _ => {}
         }
     }
@@ -694,11 +684,29 @@ fn throughput_lines<'a>(data: &UiData, doc: &StatusDoc) -> Vec<Vec<Span<'a>>> {
         ),
         data.style(p.label, false),
     ));
+    out.push(kv_spans(
+        data,
+        "gap",
+        &format!(
+            "p50 {}  p95 {}",
+            formatters::ms(doc.decode_gap_p50_ms()),
+            formatters::ms(doc.decode_gap_p95_ms())
+        ),
+        data.style(p.label, false),
+    ));
     if let Some(acc) = doc.draft_acceptance() {
         out.push(kv_spans(
             data,
             "draft",
             &format!("accept {}", formatters::pct(Some(acc * 100.0), 1)),
+            data.style(p.label, false),
+        ));
+    }
+    if let Some(total) = doc.decode_output_tokens() {
+        out.push(kv_spans(
+            data,
+            "total",
+            &format!("{} tok", formatters::int(Some(total as f64))),
             data.style(p.label, false),
         ));
     }
@@ -725,6 +733,17 @@ fn scheduler_lines<'a>(data: &UiData, doc: &StatusDoc, width: usize) -> Vec<Vec<
         data,
         "decode",
         &formatters::int(doc.decoding().map(|v| v as f64)),
+        data.style(p.label, false),
+    ));
+    let active = match (doc.prefilling(), doc.decoding()) {
+        (Some(n), _) if n > 0 => format!("prefilling {n}"),
+        (_, Some(n)) if n > 0 => format!("decoding {n}"),
+        _ => "idle".to_string(),
+    };
+    out.push(kv_spans(
+        data,
+        "active",
+        &active,
         data.style(p.label, false),
     ));
     out.push(kv_spans(
@@ -912,202 +931,86 @@ fn cache_line<'a>(data: &UiData, doc: &StatusDoc, width: usize) -> Option<Line<'
     Some(Line::from(spans))
 }
 
-// MARK: - Sessions
+// MARK: - Server
 
-fn render_sessions(frame: &mut Frame, data: &UiData, area: Rect) {
+/// The SERVER section: splashmenubar's server-side counters that /status
+/// carries and this TUI did not show — ANE placement, SSD weight reads,
+/// event-loop health, weights state — plus TODAY, the day's counts against
+/// a persisted baseline of the lifetime counters.
+fn render_server_extra(frame: &mut Frame, data: &UiData, area: Rect) {
     let p = data.theme;
-    let sessions = &data.snap.sessions;
-    let title = Line::from(vec![
-        Span::styled("SESSIONS", data.style(p.label, true)),
-        Span::styled(
-            format!("  {} on this server", sessions.len()),
-            data.style(p.muted, false),
-        ),
-    ]);
+    let title = Line::from(vec![Span::styled("SERVER", data.style(p.label, true))]);
     if area.height < 2 {
         frame.render_widget(Paragraph::new(title), area);
         return;
     }
-    let title_area = Rect {
-        height: 1,
-        ..area
-    };
-    frame.render_widget(Paragraph::new(title), title_area);
-
-    let mut table_area = Rect {
-        y: area.y + 1,
-        height: area.height - 1,
-        ..area
-    };
-    if data.expanded && area.height > 3 {
-        table_area.height -= 1;
-    }
-
-    if sessions.is_empty() {
-        let hint = Line::from(Span::styled(
-            "  no sessions connected to this server — point one at splash:  splash claude · splash codex · splash opencode",
-            data.style(p.muted, false),
-        ));
-        frame.render_widget(Paragraph::new(hint), table_area);
+    let Some(doc) = &data.snap.status else {
+        frame.render_widget(Paragraph::new(title), area);
         return;
-    }
-
-    let w = area.width as usize;
-    // Column tiers keep CPU/MEM/CONNECTION; UP and PID drop first, then
-    // DIRECTORY (the review's narrow-width priorities).
-    let cols: Vec<(&str, Constraint)> = if w >= 104 {
-        vec![
-            ("HARNESS", Constraint::Length(12)),
-            ("CPU", Constraint::Length(6)),
-            ("MEM", Constraint::Length(8)),
-            ("CONNECTION", Constraint::Length(24)),
-            ("DIRECTORY", Constraint::Min(12)),
-            ("PID", Constraint::Length(8)),
-            ("UP", Constraint::Length(10)),
-        ]
-    } else if w >= 88 {
-        vec![
-            ("HARNESS", Constraint::Length(12)),
-            ("CPU", Constraint::Length(6)),
-            ("MEM", Constraint::Length(8)),
-            ("CONNECTION", Constraint::Length(24)),
-            ("DIRECTORY", Constraint::Min(10)),
-            ("PID", Constraint::Length(8)),
-        ]
-    } else {
-        vec![
-            ("HARNESS", Constraint::Length(12)),
-            ("CPU", Constraint::Length(5)),
-            ("MEM", Constraint::Length(7)),
-            ("CONNECTION", Constraint::Min(20)),
-        ]
     };
-    let header = Row::new(
-        cols.iter()
-            .map(|(name, _)| Cell::from(*name))
-            .collect::<Vec<_>>(),
-    )
-    .style(data.style(p.muted, false));
-
-    let rows: Vec<Row> = sessions
-        .iter()
-        .enumerate()
-        .map(|(_, s)| {
-            // Ellipsize to the column instead of hard-clipping.
-            let conn_w = if w >= 88 { 24 } else { w.saturating_sub(24) };
-            let dir_w = if w >= 104 {
-                w.saturating_sub(68)
-            } else if w >= 88 {
-                w.saturating_sub(58)
-            } else {
-                0
-            };
-            let connection = match &s.marker {
-                Some(marker) => {
-                    ellipsize(&format!("→ {marker}"), conn_w.saturating_sub(1))
-                }
-                None => "— not connected".to_string(),
-            };
-            let connection_style = if s.connected() {
-                data.style(p.ok, false)
-            } else {
-                data.style(p.muted, false)
-            };
-            let directory = match (&s.cwd, &s.branch) {
-                (Some(cwd), Some(branch)) => {
-                    let text = format!("{}  {branch}", shorten_home(cwd));
-                    if dir_w > 0 {
-                        ellipsize(&text, dir_w.saturating_sub(1))
-                    } else {
-                        text
-                    }
-                }
-                (Some(cwd), None) => {
-                    let text = shorten_home(cwd);
-                    if dir_w > 0 {
-                        ellipsize(&text, dir_w.saturating_sub(1))
-                    } else {
-                        text
-                    }
-                }
-                _ => String::new(),
-            };
-            let elapsed: String = s.elapsed.chars().take(10).collect();
-            let name_style = if s.connected() {
-                data.style(p.accent, false)
-            } else {
-                data.style(Color::Reset, false)
-            };
-            let mut cells = vec![
-                Cell::from(s.harness.name).style(name_style),
-                Cell::from(
-                    s.cpu
-                        .map(|c| formatters::pct(Some(c), 0))
-                        .unwrap_or_else(|| "—".to_string()),
-                )
-                .style(data.style(p.muted, false)),
-                Cell::from(
-                    s.mem
-                        .map(|m| formatters::bytes(Some(m as f64)))
-                        .unwrap_or_else(|| "—".to_string()),
-                )
-                .style(data.style(p.muted, false)),
-            ];
-            if cols.len() >= 4 {
-                cells.push(Cell::from(connection).style(connection_style));
-            }
-            if cols.len() >= 5 {
-                cells.push(Cell::from(directory));
-            }
-            if cols.len() >= 6 {
-                cells.push(Cell::from(format!("{}", s.pid)));
-            }
-            if cols.len() >= 7 {
-                cells.push(Cell::from(elapsed));
-            }
-            Row::new(cells)
-        })
-        .collect();
-
-    let table = Table::new(
-        rows,
-        cols.iter().map(|(_, c)| *c).collect::<Vec<Constraint>>(),
-    )
-    .header(header)
-    .row_highlight_style(if data.color {
-        Style::default()
-            .bg(p.selected_bg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().add_modifier(Modifier::REVERSED)
-    });
-    let mut state =
-        TableState::default().with_selected(Some(data.selected.min(sessions.len() - 1)));
-    frame.render_stateful_widget(table, table_area, &mut state);
-
-    if data.expanded && area.height > 3 {
-        if let Some(s) = sessions.get(data.selected) {
-            let cmd_area = Rect {
-                y: area.y + area.height - 1,
-                height: 1,
-                ..area
-            };
-            let cmd: String = s
-                .command
-                .chars()
-                .take(area.width.saturating_sub(7) as usize)
-                .collect();
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    format!("     {cmd}"),
-                    data.style(p.muted, false),
-                ))),
-                cmd_area,
-            );
+    let ane = match doc.ane_ffn_state() {
+        Some(state) => {
+            let share = doc
+                .ane_ffn_share()
+                .map(|s| formatters::percent(Some(s)))
+                .unwrap_or_else(|| "—".to_string());
+            format!("{state} · {share}")
         }
-    }
+        None => "—".to_string(),
+    };
+    let health = match (doc.status_age_ms(), doc.loop_max_tick_ms()) {
+        (Some(age), Some(tick)) => format!(
+            "age {} · tick {:.1} s",
+            formatters::ms(Some(age)),
+            tick / 1000.0
+        ),
+        _ => "—".to_string(),
+    };
+    let weights = format!(
+        "{} · {} restores",
+        if doc.weights_released().unwrap_or(false) {
+            "released"
+        } else {
+            "held"
+        },
+        doc.weights_restores().unwrap_or(0)
+    );
+    let today = format!(
+        "req {} · out {} tok",
+        formatters::int(Some(data.snap.today_done as f64)),
+        formatters::int(Some(data.snap.today_output as f64))
+    );
+    let mut lines = vec![title];
+    lines.push(Line::from(kv_spans(data, "ane", &ane, data.style(p.label, false))));
+    lines.push(Line::from(kv_spans(
+        data,
+        "ssd reads",
+        &formatters::bytes(doc.weights_read_bytes().map(|v| v as f64)),
+        data.style(p.label, false),
+    )));
+    lines.push(Line::from(kv_spans(
+        data,
+        "health",
+        &health,
+        data.style(p.label, false),
+    )));
+    lines.push(Line::from(kv_spans(
+        data,
+        "weights",
+        &weights,
+        data.style(p.label, false),
+    )));
+    lines.push(Line::from(kv_spans(
+        data,
+        "today",
+        &today,
+        data.style(p.label, false),
+    )));
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
+
+/// Shorten a path under $HOME to `~/…`.
 fn shorten_home(path: &str) -> String {
     if let Some(home) = procutil::home() {
         let home = home.to_string_lossy().into_owned();
@@ -1121,8 +1024,8 @@ fn shorten_home(path: &str) -> String {
     path.to_string()
 }
 
-// MARK: - Requests
 
+// MARK: - Requests
 fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
     let p = data.theme;
     let mut lines: Vec<Line> = Vec::new();
@@ -1503,8 +1406,20 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
             SeriesKind::Count => format!(" · peak {}", formatters::int(Some(pk))),
             _ => String::new(),
         };
+        let count = data.history[sel].values.iter().filter(|v| v.is_some()).count();
+        let avg = if count > 0 {
+            data.history[sel].values.iter().filter_map(|v| *v).sum::<f64>() / count as f64
+        } else {
+            0.0
+        };
+        let avg_s = match data.history[sel].kind {
+            SeriesKind::Speed => format!(" · avg {:.1}", avg),
+            SeriesKind::Time => format!(" · avg {:.1} ms", avg),
+            SeriesKind::Count => format!(" · avg {:.0}", avg),
+            _ => format!(" · avg {}", formatters::percent(Some(avg))),
+        };
         head.push(Span::styled(
-            format!("  · now {now}{peak} · {win}"),
+            format!("  · now {now}{peak}{avg_s} · {win}"),
             data.style(p.muted, false),
         ));
     }
@@ -1587,8 +1502,6 @@ fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
         vec![
             ("q", "quit"),
             ("r", "refresh"),
-            ("↑/↓", "select"),
-            ("enter", "expand"),
             ("t", "theme"),
             ("tab", "graph"),
             ("?", "help"),
@@ -1597,7 +1510,6 @@ fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
         vec![
             ("q", "quit"),
             ("r", "refresh"),
-            ("↑/↓", "select"),
             ("?", "help"),
         ]
     } else {
@@ -1710,11 +1622,9 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
     for (key, action) in [
         ("q", "quit"),
         ("r", "refresh now"),
-        ("↑ / ↓", "select a session"),
-        ("enter", "expand the selected session's command line"),
         ("t", "cycle theme (default → dracula → light)"),
         ("Tab / ⇧Tab", "pick the history graph shown"),
-        ("1 / 2 / 3", "focus the server / sessions / requests pane"),
+        ("1 / 2", "focus the server / requests pane"),
         ("0", "show every panel again"),
         ("?", "this help"),
         ("Esc", "close this help"),
@@ -1727,9 +1637,9 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
     lines.push(Line::raw(""));
     for paragraph in [
         "splash-btop watches the local Splash harness: the server",
-        "(/status), the coding-agent sessions connected to it, and the",
-        "requests flowing through. Read-only — it never changes your",
-        "server or harness configuration.",
+        "(/status) — throughput, scheduler, memory, cache, and the",
+        "server's own health counters. Read-only — it never changes",
+        "your server or harness configuration.",
         "",
         "harness config: ● here · ○ elsewhere · – not configured ·",
         "! unreadable. History tabs: DECODE/PREFILL are the live batch",
@@ -1764,8 +1674,6 @@ mod tests {
             theme: &THEMES[0],
             color: false,
             interval: 1.0,
-            selected: 0,
-            expanded: false,
             help: false,
             attempts: &[],
             history: vec![
@@ -1822,8 +1730,6 @@ mod tests {
             theme: &THEMES[0],
             color: false,
             interval: 1.0,
-            selected: 0,
-            expanded: false,
             help: false,
             attempts: &[],
             history: vec![
@@ -1866,8 +1772,6 @@ mod tests {
             theme: &THEMES[0],
             color: false,
             interval: 1.0,
-            selected: 0,
-            expanded: false,
             help: false,
             attempts: &[],
             history: vec![],

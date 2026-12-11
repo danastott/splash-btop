@@ -119,6 +119,7 @@ impl StatusDoc {
         served_model => ["instance", "model"],
         bind_host => ["instance", "host"],
         build_id => ["identity", "cache", "build_id"],
+        ane_ffn_state => ["ane_ffn", "state"],
     }
     bool_accessors! {
         ready => ["ready"],
@@ -157,6 +158,12 @@ impl StatusDoc {
         ttft_p95_ms => ["metrics", "ttft_ms", "p95"],
         itl_p50_ms => ["metrics", "itl_ms", "p50"],
         itl_p95_ms => ["metrics", "itl_ms", "p95"],
+        decode_gap_p50_ms => ["metrics", "decode_gap_ms", "p50"],
+        decode_gap_p95_ms => ["metrics", "decode_gap_ms", "p95"],
+        status_age_ms => ["transport", "status_age_ms"],
+        ane_ffn_share => ["ane_ffn", "share"],
+        weights_read_bytes => ["disk", "weights_read_bytes"],
+        loop_max_tick_ms => ["loop", "max_tick_ms"],
         draft_acceptance => ["metrics", "draft_acceptance_rate"],
         current_decode_tps => ["metrics", "current_decode_batch", "tokens_per_second"],
         current_prefill_tps => ["metrics", "current_prefill_batch", "tokens_per_second"],
@@ -178,6 +185,7 @@ impl StatusDoc {
         requests_cancelled => ["requests", "cancelled"],
         requests_timed_out => ["requests", "timed_out"],
         requests_failed => ["requests", "failed"],
+        weights_restores => ["weights", "restores"],
         http_active => ["http", "requests", "active"],
         http_capacity => ["http", "requests", "capacity"],
         connections_active => ["http", "connections", "active"],

@@ -8,7 +8,6 @@ use serde_json::{json, Map, Value};
 use crate::client::ModelInfo;
 use crate::harness::HarnessConfigState;
 use crate::logtail::{LogEvent, LogRequest};
-use crate::processes::Session;
 use crate::status::StatusDoc;
 use crate::sysmon::Usage;
 
@@ -21,7 +20,8 @@ pub struct Snapshot {
     pub status: Option<StatusDoc>,
     pub models: Vec<ModelInfo>,
     pub fetch_error: Option<String>,
-    pub sessions: Vec<Session>,
+    pub today_done: u64,
+    pub today_output: u64,
     pub harness_states: Vec<(String, String, HarnessConfigState)>,
     pub log_path: Option<PathBuf>,
     pub log_finished: Vec<LogRequest>,
@@ -160,30 +160,8 @@ impl Snapshot {
                 "reasoning_efforts": m.reasoning_efforts,
                 "default_reasoning": m.default_reasoning,
             })).collect()),
-            "sessions": Value::Array(self.sessions.iter().map(|s| {
-                let mut d = json!({
-                    "harness": s.harness.id,
-                    "name": s.harness.name,
-                    "pid": s.pid,
-                    "ppid": s.ppid,
-                    "elapsed": s.elapsed,
-                    "connected": s.connected(),
-                    "command": s.command,
-                });
-                if let Some(marker) = &s.marker {
-                    d["marker"] = json!(marker);
-                }
-                if let Some(port) = s.port {
-                    d["port"] = json!(port);
-                }
-                if let Some(cwd) = &s.cwd {
-                    d["cwd"] = json!(cwd);
-                }
-                if let Some(branch) = &s.branch {
-                    d["branch"] = json!(branch);
-                }
-                d
-            }).collect()),
+            "today_done": self.today_done,
+            "today_output": self.today_output,
             "harness_config": Value::Array(self.harness_states.iter().map(|(id, name, state)| {
                 let mut d = json!({ "id": id, "name": name });
                 match state {

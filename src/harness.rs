@@ -40,25 +40,39 @@ impl HarnessTarget {
     }
 }
 
+/// A coding harness that can be pointed at a splash server. The catalog is
+/// splashmenubar's AIHarnesses.all: the binaries splash's launchers and the
+/// menu bar app know how to connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Harness {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub binary: &'static str,
+}
+
+pub const HARNESS_CATALOG: &[Harness] = &[
+    Harness { id: "claude", name: "Claude Code", binary: "claude" },
+    Harness { id: "codex", name: "Codex", binary: "codex" },
+    Harness { id: "pi", name: "pi", binary: "pi" },
+    Harness { id: "omp", name: "omp", binary: "omp" },
+    Harness { id: "hermes", name: "Hermes", binary: "hermes" },
+    Harness { id: "opencode", name: "OpenCode", binary: "opencode" },
+    Harness { id: "copilot", name: "Copilot CLI", binary: "copilot" },
+    Harness { id: "droid", name: "Droid", binary: "droid" },
+    Harness { id: "grok", name: "Grok Build", binary: "grok" },
+    Harness { id: "kilo", name: "Kilo", binary: "kilo" },
+    Harness { id: "kimi", name: "Kimi Code", binary: "kimi" },
+    Harness { id: "mastracode", name: "Mastra Code", binary: "mastracode" },
+    Harness { id: "qwen", name: "Qwen Code", binary: "qwen" },
+];
+
 /// The harness ids with a portable reader, in panel order.
 pub const READABLE: &[&str] = &[
     "claude", "codex", "opencode", "pi", "hermes", "omp", "kilo",
 ];
 
-/// Config file name per harness id, for the connection column when the
-/// splash connection lives in the config rather than the environment.
-pub fn config_file_label(id: &str) -> &'static str {
-    match id {
-        "claude" => "settings.json",
-        "codex" => "config.toml",
-        "pi" => "models.json",
-        "omp" => "models.yml",
-        "hermes" => "config.yaml",
-        _ => "config",
-    }
-}
 
-/// The status of one harness by id (processes::HARNESS_CATALOG's ids).
+/// The status of one harness by id (HARNESS_CATALOG's ids).
 /// Harnesses without a portable reader report NotConfigured.
 pub fn status(id: &str, target: &HarnessTarget, home: Option<&Path>) -> HarnessConfigState {
     let home = home
@@ -82,7 +96,7 @@ pub fn all_states(
     target: &HarnessTarget,
     home: Option<&Path>,
 ) -> Vec<(String, String, HarnessConfigState)> {
-    let names: std::collections::HashMap<&str, &str> = crate::processes::HARNESS_CATALOG
+    let names: std::collections::HashMap<&str, &str> = HARNESS_CATALOG
         .iter()
         .map(|h| (h.id, h.name))
         .collect();

@@ -1,8 +1,8 @@
 //! splash-btop — a terminal monitor for the Splash harness.
 //!
 //! Like abtop, but for Splash: it watches the local inference server
-//! (/status), the coding-agent sessions connected to it, and the requests
-//! flowing through — read-only, no keys, no configuration changes.
+//! (/status) — throughput, scheduler, memory, cache and the server's own
+//! health counters — read-only, no keys, no configuration changes.
 
 mod client;
 mod config;
@@ -13,14 +13,13 @@ mod history;
 mod http;
 mod logtail;
 mod procutil;
-mod processes;
+mod today;
 mod snapshot;
 mod status;
 mod sysmon;
 mod term;
 mod ui;
 
-use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -35,7 +34,7 @@ use crate::client::ModelInfo;
 use crate::discovery::{Attempt, Discovered};
 use crate::history::{History, Sample};
 use crate::logtail::RequestLog;
-use crate::processes::Session;
+use crate::today::Today;
 use crate::snapshot::Snapshot;
 use crate::sysmon::{SysMon, Usage};
 use crate::ui::{SeriesKind, SeriesView};
@@ -154,12 +153,12 @@ struct App {
     models: Vec<ModelInfo>,
     fetch_error: Option<String>,
     last_attempts: Vec<Attempt>,
-    sessions: Vec<Session>,
+    today: Today,
     usage: Usage,
     harness_states: Vec<(String, String, harness::HarnessConfigState)>,
     snap: Snapshot,
-    selected: usize,
-    expanded: bool,
+    today_done: u64,
+    today_output: u64,
     help: bool,
     tick_count: u64,
 }
@@ -210,12 +209,12 @@ impl App {
             models: Vec::new(),
             fetch_error: None,
             last_attempts: Vec::new(),
-            sessions: Vec::new(),
+            today: Today::load(),
             usage: Usage::default(),
             harness_states: Vec::new(),
             snap: Snapshot::default(),
-            selected: 0,
-            expanded: false,
+            today_done: 0,
+            today_output: 0,
             help: false,
             tick_count: 0,
         }
@@ -280,30 +279,27 @@ impl App {
             .as_ref()
             .map(|s| harness::all_states(&harness::HarnessTarget { port: s.port }, None))
             .unwrap_or_default();
-        // Config-file connections (omp's models.yml, pi's models.json,
-        // …) point at a port; feed the connected ones to the scan so
-        // those harnesses' processes count as connected.
-        let config_links: HashMap<String, (String, u16)> = self
-            .harness_states
-            .iter()
-            .filter(|(_, _, state)| matches!(state, harness::HarnessConfigState::Connected))
-            .filter_map(|(id, _, _)| {
-                self.server.as_ref().map(|s| {
-                    (
-                        id.clone(),
-                        (harness::config_file_label(id).to_string(), s.port),
-                    )
-                })
+        // 4. Today's request/output counts: splashmenubar persists a daily
+        // baseline of splash's lifetime counters so its TODAY block
+        // survives restarts; the server log carries no date, so do the
+        // same against a small state file beside the config.
+        let counters = self
+            .snap
+            .status
+            .as_ref()
+            .map(|d| {
+                (
+                    d.requests_completed().unwrap_or(0).max(0) as u64,
+                    d.decode_output_tokens().unwrap_or(0.0).max(0.0) as u64,
+                )
             })
-            .collect();
-        self.sessions = processes::scan(
-            &self.sysmon,
-            self.server.as_ref().map(|s| s.port),
-            self.server.as_ref().and_then(|s| s.doc.served_model()),
-            &config_links,
-        );
+            .unwrap_or((0, 0));
+        let (done, output) =
+            self.today.roll(chrono::Local::now(), counters.0, counters.1);
+        self.today_done = done;
+        self.today_output = output;
 
-        // 4. The server log, when one exists.
+        // 5. The server log, when one exists.
         self.logtail.poll();
         let doc = self.server.as_ref().map(|s| &s.doc);
         let decoding_now = doc.and_then(|d| d.decoding()).unwrap_or(0) > 0;
@@ -353,7 +349,8 @@ impl App {
             status: self.server.as_ref().map(|s| s.doc.clone()),
             models: self.models.clone(),
             fetch_error: self.fetch_error.clone(),
-            sessions: self.sessions.clone(),
+            today_done: self.today_done,
+            today_output: self.today_output,
             harness_states: self.harness_states.clone(),
             log_path: self.logtail.source_path().map(|p| p.to_path_buf()),
             log_finished: self.logtail.finished().to_vec(),
@@ -369,8 +366,6 @@ impl App {
             theme: self.theme,
             color: self.color,
             interval: self.interval,
-            selected: self.selected.min(self.snap.sessions.len().saturating_sub(1)),
-            expanded: self.expanded,
             help: self.help,
             attempts: &self.last_attempts,
             history: vec![
@@ -544,10 +539,6 @@ impl App {
                                 self.focus = 2;
                                 needs_draw = true;
                             }
-                            KeyCode::Char('3') => {
-                                self.focus = 3;
-                                needs_draw = true;
-                            }
                             KeyCode::Char('0') => {
                                 self.focus = 0;
                                 needs_draw = true;
@@ -559,24 +550,6 @@ impl App {
                             KeyCode::Esc => {
                                 if self.help {
                                     self.help = false;
-                                    needs_draw = true;
-                                }
-                            }
-                            KeyCode::Up | KeyCode::Char('k') => {
-                                if self.selected > 0 {
-                                    self.selected -= 1;
-                                    needs_draw = true;
-                                }
-                            }
-                            KeyCode::Down | KeyCode::Char('j') => {
-                                if self.selected + 1 < self.sessions.len() {
-                                    self.selected += 1;
-                                    needs_draw = true;
-                                }
-                            }
-                            KeyCode::Enter => {
-                                if !self.sessions.is_empty() {
-                                    self.expanded = !self.expanded;
                                     needs_draw = true;
                                 }
                             }

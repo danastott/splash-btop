@@ -2,20 +2,20 @@
 
 Like [abtop](https://github.com/graykode/abtop), but for the
 [Splash](https://github.com/incoai/splash) harness: a terminal monitor
-for the local Splash inference server and the coding-agent sessions
-connected to it.
+for the local Splash inference server — the same counters Splash Menu
+Bar shows, in a terminal.
 
 It finds the running splash server the same way
 [Splash Menu Bar](https://github.com/danastott/splashmenubar) does
 (serve records, process scan, port list), reads its `GET /status`,
-lists the coding-agent sessions pointed at that server, tails the
-server log for finished requests
+— every counter the menu bar's gauges, LOAD, TODAY and SERVER
+blocks show, tails the server log for finished requests
 when one exists, and samples CPU/GPU/memory — all read-only: no keys,
 no changes to your server or harness configuration.
 
 Built on Splash Menu Bar's domain logic (ported read-only pieces: the
 `/status` subset, the harness config readers, the request-log grammar,
-the system sampler) and inspired by abtop's sessions monitor.
+the system sampler) and abtop's top-style layout.
 
 ## Requirements
 
@@ -56,11 +56,9 @@ splash-btop --no-color
 | --- | --- |
 | `q` | quit |
 | `r` | refresh now |
-| `↑` / `↓` | select a session |
-| `enter` | expand the selected session's command line |
 | `t` | cycle theme (saved to the config) |
 | `Tab` / `Shift-Tab` | pick which history graph the bars show |
-| `1` / `2` / `3` | focus the server / sessions / requests pane |
+| `1` / `2` | focus the server / requests pane |
 | `0` | back to every panel |
 | `?` / `Esc` | help |
 
@@ -69,18 +67,18 @@ splash-btop --no-color
 - **Header** — server, port, pid, uptime; the served model, context,
   modalities, ready/thermal/pressure state.
 - **Throughput** — prefill and decode tok/s, current
-  batch speed, TTFT and ITL percentiles, DFlash2 draft acceptance.
-- **Scheduler** — queued/prefilling/decoding, admission waits, HTTP and
+  batch speed, TTFT, ITL and decode-gap percentiles, total output
+  tokens, DFlash2 draft acceptance.
+- **Scheduler** — active state (idle/prefilling/decoding),
+  queued/prefilling/decoding, admission waits, HTTP and
   connection load, the concurrent-request limit.
 - **Metal memory** — the governor's charged bytes against its limit with
   a gauge, allocated/peak, KV pages, recurrent-state entries.
 - **Cache & disk** — prefix-cache hit rates, SSD cache use, write gating.
-- **Sessions** — only the coding-agent sessions pointed at this server
-  (the catalog Splash Menu Bar knows: Claude Code, Codex, pi, omp,
-  Hermes, OpenCode, Copilot, Droid, Grok, Kilo, Kimi, Mastra Code,
-  Qwen Code), with its CPU, memory, connection marker, working
-  directory and git branch; agents on cloud models are not this tool's
-  business.
+- **Server** — the menu bar's server-side counters: ANE state and
+  share, SSD weight reads, event-loop age and tick, weights released /
+  restored, and TODAY: today's completed requests and output tokens
+  against a persisted baseline of the lifetime counters.
 - **Requests** — live in-flight requests from `/status` (tokens, phase,
   age), finished requests from the server log when one exists, and the
   lifetime counters.
