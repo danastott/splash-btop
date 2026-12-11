@@ -84,8 +84,6 @@ splash-btop --no-color
 - **Requests** — live in-flight requests from `/status` (tokens, phase,
   age), finished requests from the server log when one exists, and the
   lifetime counters.
-- **Harness config** — where each harness's persistent configuration
-  points: ● this server, ○ elsewhere, – not configured, ! unreadable.
 - **System** — the current values in a 2-row × 3-col table: DECODE and
   PREFILL tok/s (live batch speed while the phase runs), GPU and CPU,
   RAM and cache hit rate, each column pairing two metrics, each with a

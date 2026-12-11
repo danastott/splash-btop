@@ -10,7 +10,6 @@ use ratatui::{
 
 use crate::discovery::Attempt;
 use crate::formatters;
-use crate::harness::HarnessConfigState;
 use crate::procutil;
 use crate::logtail::LogRequest;
 use crate::snapshot::Snapshot;
@@ -191,12 +190,6 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
             1
         }
         + 1;
-    let events_h = if data.snap.log_events.is_empty() {
-        0
-    } else {
-        1
-    };
-    let harness_h = harness_height(data, area.width as usize);
     let system_h = 2;
     let history_h = 4;
     // The cache line is its own section now, after the live graph and
@@ -219,13 +212,8 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         let mid = (area.height as usize).saturating_sub(3);
         let requests_h2 = requests_h.min(mid);
         let right_used = requests_h2 + server_x_h;
-        // EVENTS and HARNESS CONFIG ride the bottom band in both layouts,
-        // so shrinking the window reflows panels instead of conjuring them.
-        let leftover = mid
-            .saturating_sub(left_used.max(right_used))
-            .saturating_sub(events_h)
-            .saturating_sub(harness_h);
-        let bottom_h = system_h + history_h + leftover + events_h + harness_h;
+        let leftover = mid.saturating_sub(left_used.max(right_used));
+        let bottom_h = system_h + history_h + leftover;
         let cols = Rect {
             y: area.y + 2,
             height: (area.height as usize).saturating_sub(3 + bottom_h) as u16,
@@ -256,8 +244,6 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         let bottom_rects = Layout::vertical([
             Constraint::Length(system_h as u16),
             Constraint::Min(0),
-            Constraint::Length(events_h as u16),
-            Constraint::Length(harness_h as u16),
         ])
         .split(bottom_area);
         render_header(frame, data, Rect { height: 2, ..area });
@@ -267,8 +253,6 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         render_server_extra(frame, data, right_rects[1]);
         render_system(frame, data, bottom_rects[0]);
         render_history(frame, data, bottom_rects[1]);
-        render_events(frame, data, bottom_rects[2]);
-        render_harness(frame, data, bottom_rects[3]);
         render_footer(
             frame,
             data,
@@ -295,9 +279,7 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         Section { sticky: 83, display: 2, height: history_h, fallback: 0 },
         Section { sticky: 70, display: 3, height: cache_h, fallback: 0 },
         Section { sticky: 80, display: 4, height: requests_h, fallback: 2 },
-        Section { sticky: 60, display: 5, height: events_h, fallback: 0 },
-        Section { sticky: 55, display: 6, height: harness_h, fallback: 0 },
-        Section { sticky: 62, display: 7, height: server_x_h, fallback: 0 },
+        Section { sticky: 62, display: 5, height: server_x_h, fallback: 0 },
     ];
     sections.retain(|s| s.height > 0);
 
@@ -344,42 +326,11 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
             2 => render_history(frame, data, section_area),
             3 => render_cache(frame, data, section_area),
             4 => render_requests(frame, data, section_area),
-            5 => render_events(frame, data, section_area),
-            6 => render_harness(frame, data, section_area),
-            7 => render_server_extra(frame, data, section_area),
+            5 => render_server_extra(frame, data, section_area),
             _ => {}
         }
     }
     render_footer(frame, data, layout[layout.len() - 1]);
-}
-
-fn harness_height(data: &UiData, width: usize) -> usize {
-    if data.snap.harness_states.is_empty() {
-        return 0;
-    }
-    // Mirror render_harness's wrap: two-space indent, three-space
-    // separators, wrap when the next entry plus separator would not fit.
-    let usable = width.saturating_sub(2).max(10);
-    let mut rows = 1usize;
-    let mut used = 2usize;
-    for (_, name, state) in &data.snap.harness_states {
-        let entry = name.chars().count()
-            + 2
-            + match state {
-                HarnessConfigState::Elsewhere(url) => {
-                    1
-                        + url.chars().take(24).count()
-                        + usize::from(url.chars().count() > 24)
-                }
-                _ => 0,
-            };
-        if used + entry + 3 > usable && used > 2 {
-            rows += 1;
-            used = 2;
-        }
-        used += entry + 3;
-    }
-    1 + rows
 }
 
 /// Truncate to `w` columns with a trailing ellipsis, instead of letting
@@ -1280,52 +1231,6 @@ fn log_request_line<'a>(data: &UiData, r: &LogRequest) -> Line<'a> {
     Line::from(spans)
 }
 
-fn render_events(frame: &mut Frame, data: &UiData, area: Rect) {
-    let p = data.theme;
-    let text: Vec<String> = data.snap.log_events.iter().map(|e| e.text.clone()).collect();
-    let line = Line::from(vec![
-        Span::styled("EVENTS  ", data.style(p.label, true)),
-        Span::styled(text.join(" · "), data.style(p.muted, false)),
-    ]);
-    frame.render_widget(Paragraph::new(line), area);
-}
-
-// MARK: - Harness config
-
-fn render_harness(frame: &mut Frame, data: &UiData, area: Rect) {
-    let p = data.theme;
-    let mut lines = vec![Line::from(
-        Span::styled("HARNESS CONFIG", data.style(p.label, true)),
-    )];
-    let mut current: Vec<Span> = vec![Span::raw("  ")];
-    let mut used = 2usize;
-    for (_id, name, state) in &data.snap.harness_states {
-        let (entry, style) = match state {
-            HarnessConfigState::Connected => (format!("{name} ●"), data.style(p.ok, false)),
-            HarnessConfigState::Elsewhere(url) => {
-                let short: String = url.chars().take(24).collect();
-                let suffix = if url.chars().count() > 24 { "…" } else { "" };
-                (format!("{name} ○ {short}{suffix}"), data.style(p.muted, false))
-            }
-            HarnessConfigState::NotConfigured => (format!("{name} –"), data.style(p.muted, false)),
-            HarnessConfigState::Unreadable(_) => (format!("{name} !"), data.style(p.warn, false)),
-        };
-        if used + entry.chars().count() + 3 > area.width.saturating_sub(2) as usize && used > 2 {
-            lines.push(Line::from(std::mem::take(&mut current)));
-            current = vec![Span::raw("  ")];
-            used = 2;
-        }
-        let entry_width = entry.chars().count();
-        current.push(Span::styled(entry, style));
-        current.push(Span::raw("   "));
-        used += entry_width + 3;
-    }
-    if used > 2 {
-        lines.push(Line::from(current));
-    }
-    frame.render_widget(Paragraph::new(lines), area);
-}
-
 // MARK: - System & footer
 
 /// The current values as a 2-row × 3-col table: one cell per metric —
@@ -1692,9 +1597,8 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
         "server's own health counters. Read-only — it never changes",
         "your server or harness configuration.",
         "",
-        "harness config: ● here · ○ elsewhere · – not configured ·",
-        "! unreadable. History tabs: DECODE/PREFILL are the live batch",
-        "speed while the phase runs (the server block shows averages);",
+        "History tabs: DECODE/PREFILL are the live batch speed while the",
+        "phase runs (the server block shows averages);",
         "TTFT/ITL are ms; QUEUE is depth; MEM is charged Metal memory;",
         "newest sample sits at the right edge of the chart.",
         "",
@@ -1924,40 +1828,6 @@ mod tests {
         );
         let gap = kv - line[..kv].trim_end().chars().count();
         assert!(gap >= 2, "the columns need a gap, got {gap}: {line:?}");
-    }
-
-    /// The wide dashboard shows the same sections as the stacked one:
-    /// EVENTS lives in the right column's slack at ≥140 cols too.
-    #[test]
-    fn test_wide_layout_shows_events() {
-        let mut snap = Snapshot::default();
-        snap.log_events.push(crate::logtail::LogEvent {
-            kind: "thermal".into(),
-            text: "fair".into(),
-            clock: None,
-        });
-        let data = UiData {
-            snap: &snap,
-            theme: &THEMES[0],
-            color: false,
-            interval: 1.0,
-            help: false,
-            attempts: &[],
-            history: vec![SeriesView {
-                label: "DECODE",
-                kind: SeriesKind::Speed,
-                values: vec![],
-            }],
-            history_tab: 0,
-            focus: 0,
-        };
-        let mut term =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 24)).unwrap();
-        term.draw(|frame| render_main(frame, &data, frame.area()))
-            .unwrap();
-        let buffer = term.backend().buffer().clone();
-        let content: String = buffer.content.iter().map(|c| c.symbol()).collect();
-        assert!(content.contains("EVENTS"), "events missing: {content:?}");
     }
 
     /// The CACHE section is a key/value column like the other panels:
