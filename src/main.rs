@@ -13,11 +13,11 @@ mod history;
 mod http;
 mod logtail;
 mod procutil;
-mod today;
 mod snapshot;
 mod status;
 mod sysmon;
 mod term;
+mod today;
 mod ui;
 
 use std::io::{IsTerminal, Write};
@@ -34,13 +34,17 @@ use crate::client::ModelInfo;
 use crate::discovery::{Attempt, Discovered};
 use crate::history::{History, Sample};
 use crate::logtail::RequestLog;
-use crate::today::Today;
 use crate::snapshot::Snapshot;
 use crate::sysmon::{SysMon, Usage};
-use crate::ui::{SeriesKind, SeriesView};
+use crate::today::Today;
 use crate::ui::UiData;
+use crate::ui::{SeriesKind, SeriesView};
 
 static QUIT: AtomicBool = AtomicBool::new(false);
+
+/// Total budget for one discovery pass's probing: the worst case is this
+/// plus one fetch deadline, instead of one deadline per candidate.
+const DISCOVERY_BUDGET: Duration = Duration::from_secs(5);
 
 fn install_signal_handlers() {
     // Ctrl-C / SIGTERM set the flag; the event loop notices and restores
@@ -78,8 +82,7 @@ options:
   --version          print the version
 
 keys:
-  q quit · r refresh · ↑/↓ select session · enter expand command
-  t cycle theme · ? help
+  q quit · r refresh · t theme · Tab graph · 1/2/0 focus · ? help
 
 discovery order: --port (forces it), $SPLASH_PORT, splash's
 serve-<port>.json records, running splash server processes, then common
@@ -110,9 +113,12 @@ fn parse_options(args: Vec<String>) -> Result<Options, String> {
                 let v = args.get(i).ok_or("--interval needs a value")?;
                 let interval: f64 = v
                     .parse()
-                    .map_err(|_| "--interval needs seconds ≥ 0.1".to_string())?;
-                if interval < 0.1 {
-                    return Err("--interval needs seconds ≥ 0.1".to_string());
+                    .map_err(|_| "--interval needs a number in 0.1...86400".to_string())?;
+                // NaN and inf compare false against every bound, and 1e300
+                // would panic Duration::from_secs_f64 downstream — screen
+                // for finite and in-range explicitly.
+                if !(interval.is_finite() && (0.1..=86400.0).contains(&interval)) {
+                    return Err("--interval needs a number in 0.1...86400".to_string());
                 }
                 o.interval = Some(interval);
             }
@@ -136,6 +142,14 @@ fn parse_options(args: Vec<String>) -> Result<Options, String> {
     Ok(o)
 }
 
+/// The interval the run loop uses: the flag, else the config, else 1.0 —
+/// screened, because `Duration::from_secs_f64` panics on negative or
+/// non-finite values and 0 would busy-loop the tick at 100% CPU.
+fn sanitize_interval(v: Option<f64>) -> f64 {
+    v.filter(|v| v.is_finite() && (0.1..=86400.0).contains(v))
+        .unwrap_or(1.0)
+}
+
 struct App {
     opts: Options,
     config: config::AppConfig,
@@ -152,6 +166,13 @@ struct App {
     server: Option<Discovered>,
     models: Vec<ModelInfo>,
     fetch_error: Option<String>,
+    /// Consecutive /status failures while keeping the last-known server.
+    fetch_failures: u32,
+    /// Tick of the last /v1/models attempt (0 = never tried).
+    models_last_attempt: u64,
+    /// When the last /status fetch succeeded — the staleness banner's
+    /// reference point.
+    last_good: Option<Instant>,
     last_attempts: Vec<Attempt>,
     today: Today,
     usage: Usage,
@@ -172,7 +193,7 @@ impl App {
             .or(config.theme.as_deref())
             .unwrap_or("default");
         let theme = ui::theme_named(theme_name).unwrap_or(&ui::THEMES[0]);
-        let interval = opts.interval.or(config.interval).unwrap_or(1.0);
+        let interval = sanitize_interval(opts.interval.or(config.interval));
         let env_port = std::env::var("SPLASH_PORT")
             .ok()
             .and_then(|v| v.parse().ok());
@@ -208,6 +229,9 @@ impl App {
             server: None,
             models: Vec::new(),
             fetch_error: None,
+            fetch_failures: 0,
+            models_last_attempt: 0,
+            last_good: None,
             last_attempts: Vec::new(),
             today: Today::load(),
             usage: Usage::default(),
@@ -225,8 +249,14 @@ impl App {
     fn tick(&mut self) {
         self.tick_count += 1;
 
-        // 1. Find (or re-find) the server. A failed fetch drops `server`,
-        //    so the next tick rediscovers; a forced --port just retries it.
+        // 1. Find (or re-find) the server. A transient fetch failure keeps
+        //    the last-known server and its doc, so the dashboard degrades
+        //    to a staleness banner instead of flipping to not-found; only
+        //    MAX_FETCH_FAILURES consecutive failures give up, and then the
+        //    next tick runs full discovery again. A forced --port just
+        //    retries it.
+        const MAX_FETCH_FAILURES: u32 = 5;
+        let mut doc_fresh = false;
         if self.server.is_none() {
             match discovery::resolve(
                 self.forced_port,
@@ -234,43 +264,66 @@ impl App {
                 None,
                 None,
                 |port| client::fetch_status(port).map_err(|e| e.to_string()),
+                DISCOVERY_BUDGET,
             ) {
                 Ok(found) => {
+                    // The probe already fetched this port's /status, so
+                    // its doc is fresh — no re-fetch of the same port.
                     self.server = Some(found);
                     self.fetch_error = None;
+                    self.fetch_failures = 0;
+                    self.last_good = Some(Instant::now());
+                    doc_fresh = true;
                 }
                 Err(attempts) => {
                     self.last_attempts = attempts;
-                    self.server = None;
                 }
             }
         }
-        if let Some(server) = self.server.take() {
-            match client::fetch_status(server.port) {
-                Ok(doc) => {
-                    let source = server.source.clone();
-                    let port = server.port;
-                    self.server = Some(Discovered { port, source, doc });
-                    // The model list barely changes; read it every tenth
-                    // tick (and always once).
-                    if self.models.is_empty() || self.tick_count % 10 == 1 {
-                        if let Ok(fresh) = client::fetch_models(port) {
-                            if !fresh.is_empty() {
-                                self.models = fresh;
-                            }
+        if !doc_fresh {
+            if let Some(server) = self.server.take() {
+                match client::fetch_status(server.port) {
+                    Ok(doc) => {
+                        let source = server.source.clone();
+                        let port = server.port;
+                        self.server = Some(Discovered { port, source, doc });
+                        self.fetch_error = None;
+                        self.fetch_failures = 0;
+                        self.last_good = Some(Instant::now());
+                        doc_fresh = true;
+                    }
+                    Err(e) => {
+                        self.fetch_error = Some(e.to_string());
+                        self.fetch_failures += 1;
+                        if self.fetch_failures >= MAX_FETCH_FAILURES {
+                            self.server = None;
+                            self.fetch_failures = 0;
+                        } else {
+                            self.server = Some(server);
                         }
                     }
-                    self.fetch_error = None;
                 }
-                Err(e) => {
-                    self.fetch_error = Some(e.to_string());
-                    self.server = None;
+            }
+        }
+        if doc_fresh {
+            // The model list barely changes: try once, then every tenth
+            // tick regardless of outcome — an empty or missing list used
+            // to re-fire the fetch on every single tick.
+            if self.models_last_attempt == 0
+                || self.tick_count.saturating_sub(self.models_last_attempt) >= 10
+            {
+                self.models_last_attempt = self.tick_count;
+                if let Some(port) = self.server.as_ref().map(|s| s.port) {
+                    if let Ok(fresh) = client::fetch_models(port) {
+                        if !fresh.is_empty() {
+                            self.models = fresh;
+                        }
+                    }
                 }
             }
         }
 
-        // 2. Host load first: the session scan reads per-process CPU and
-        // memory from this tick's refresh.
+        // 2. Host load for this tick: CPU, GPU and memory.
         self.usage = self.sysmon.sample();
 
         // 3. Harness configuration states, then coding-agent sessions.
@@ -282,26 +335,27 @@ impl App {
         // 4. Today's request/output counts: splashmenubar persists a daily
         // baseline of splash's lifetime counters so its TODAY block
         // survives restarts; the server log carries no date, so do the
-        // same against a small state file beside the config.
-        let counters = self
-            .snap
-            .status
-            .as_ref()
-            .map(|d| {
-                (
-                    d.requests_completed().unwrap_or(0).max(0) as u64,
-                    d.decode_output_tokens().unwrap_or(0.0).max(0.0) as u64,
-                )
-            })
-            .unwrap_or((0, 0));
-        let (done, output) =
-            self.today.roll(chrono::Local::now(), counters.0, counters.1);
-        self.today_done = done;
-        self.today_output = output;
+        // same against a small state file beside the config. Only roll
+        // with live counters: rebasing to (0, 0) during an outage would
+        // store a zero baseline, and the server's whole lifetime would
+        // read as "today" once it returns.
+        if let Some(doc) = self.server.as_ref().map(|s| &s.doc) {
+            let completed = doc.requests_completed().unwrap_or(0).max(0) as u64;
+            let output = doc.decode_output_tokens().unwrap_or(0.0).max(0.0) as u64;
+            let (done, out) = self.today.roll(chrono::Local::now(), completed, output);
+            self.today_done = done;
+            self.today_output = out;
+        }
 
         // 5. The server log, when one exists.
         self.logtail.poll();
-        let doc = self.server.as_ref().map(|s| &s.doc);
+        // While a fetch is failing, the kept doc is stale: gap the
+        // server-side series instead of charting frozen values as live.
+        let doc = if self.fetch_error.is_some() {
+            None
+        } else {
+            self.server.as_ref().map(|s| &s.doc)
+        };
         let decoding_now = doc.and_then(|d| d.decoding()).unwrap_or(0) > 0;
         let prefilling_now = doc.and_then(|d| d.prefilling()).unwrap_or(0) > 0;
         self.history.push(Sample {
@@ -329,7 +383,7 @@ impl App {
                 let charged = d.charged_bytes()?;
                 let limit = d.memory_limit_bytes()?;
                 if limit > 0.0 {
-                    Some((charged as f64 / limit as f64).clamp(0.0, 1.0))
+                    Some((charged / limit).clamp(0.0, 1.0))
                 } else {
                     None
                 }
@@ -349,6 +403,7 @@ impl App {
             status: self.server.as_ref().map(|s| s.doc.clone()),
             models: self.models.clone(),
             fetch_error: self.fetch_error.clone(),
+            stale_secs: self.last_good.map(|t| t.elapsed().as_secs()),
             today_done: self.today_done,
             today_output: self.today_output,
             harness_states: self.harness_states.clone(),
@@ -433,8 +488,7 @@ impl App {
             let value = self.snap.to_json(env!("CARGO_PKG_VERSION"));
             println!(
                 "{}",
-                serde_json::to_string_pretty(&value)
-                    .unwrap_or_else(|_| "{}".to_string())
+                serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
             );
             return Ok(());
         }
@@ -488,8 +542,8 @@ impl App {
     fn event_loop(&mut self) -> std::io::Result<()> {
         let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
         let mut last_tick = Instant::now() - Duration::from_secs(10); // tick immediately
-        // Draw only when something changed: a tick, a state-changing key,
-        // or a resize. Idle polls must not cycle the cursor.
+                                                                      // Draw only when something changed: a tick, a state-changing key,
+                                                                      // or a resize. Idle polls must not cycle the cursor.
         let mut needs_draw = true;
         loop {
             if QUIT.load(Ordering::Relaxed) {
@@ -503,9 +557,7 @@ impl App {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         match key.code {
                             KeyCode::Char('q') => return Ok(()),
-                            KeyCode::Char('c')
-                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                            {
+                            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                                 return Ok(());
                             }
                             KeyCode::Char('r') => {
@@ -521,13 +573,11 @@ impl App {
                             }
                             KeyCode::Tab => {
                                 // Ten series, see ui_data's history vec.
-                                self.history_tab =
-                                    (self.history_tab + 1) % ui::HISTORY_SERIES;
+                                self.history_tab = (self.history_tab + 1) % ui::HISTORY_SERIES;
                                 needs_draw = true;
                             }
                             KeyCode::BackTab => {
-                                self.history_tab = (self.history_tab
-                                    + ui::HISTORY_SERIES - 1)
+                                self.history_tab = (self.history_tab + ui::HISTORY_SERIES - 1)
                                     % ui::HISTORY_SERIES;
                                 needs_draw = true;
                             }
@@ -547,11 +597,9 @@ impl App {
                                 self.help = !self.help;
                                 needs_draw = true;
                             }
-                            KeyCode::Esc => {
-                                if self.help {
-                                    self.help = false;
-                                    needs_draw = true;
-                                }
+                            KeyCode::Esc if self.help => {
+                                self.help = false;
+                                needs_draw = true;
                             }
                             _ => {}
                         }
@@ -631,8 +679,25 @@ mod tests {
         assert!(parse_options(vec!["--port".into(), "0".into()]).is_err());
         assert!(parse_options(vec!["--port".into(), "x".into()]).is_err());
         assert!(parse_options(vec!["--interval".into(), "0.01".into()]).is_err());
+        assert!(parse_options(vec!["--interval".into(), "0".into()]).is_err());
+        assert!(parse_options(vec!["--interval".into(), "-1".into()]).is_err());
+        assert!(parse_options(vec!["--interval".into(), "nan".into()]).is_err());
+        assert!(parse_options(vec!["--interval".into(), "inf".into()]).is_err());
+        assert!(parse_options(vec!["--interval".into(), "1e300".into()]).is_err());
         assert!(parse_options(vec!["--nope".into()]).is_err());
         assert!(parse_options(vec!["--port".into()]).is_err());
+    }
+
+    /// The run-loop interval is screened: bad shapes from either source
+    /// (flag or config) fall back to 1.0, never a panic or a busy loop.
+    #[test]
+    fn test_sanitize_interval() {
+        assert_eq!(sanitize_interval(None), 1.0);
+        assert_eq!(sanitize_interval(Some(0.5)), 0.5);
+        assert_eq!(sanitize_interval(Some(86400.0)), 86400.0);
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300] {
+            assert_eq!(sanitize_interval(Some(bad)), 1.0, "{bad} must fall back");
+        }
     }
 
     /// The history tab strip cycles in the same kind grouping the
@@ -647,5 +712,8 @@ mod tests {
             &labels[..6],
             ["DECODE", "PREFILL", "GPU", "CPU", "RAM", "CACHE"]
         );
+        // The tab strip cycles modulo ui::HISTORY_SERIES: a series vec of
+        // a different length would make tabs unreachable or mislabelled.
+        assert_eq!(data.history.len(), ui::HISTORY_SERIES);
     }
 }

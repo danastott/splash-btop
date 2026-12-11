@@ -5,6 +5,7 @@
 //! candidate is probed with /status until one answers as splash.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::procutil;
 use crate::status::StatusDoc;
@@ -46,11 +47,15 @@ pub fn serve_records(dir: &Path) -> Vec<(u16, Option<i64>, Option<String>)> {
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(stem) = name.strip_prefix("serve-").and_then(|s| s.strip_suffix(".json"))
+        let Some(stem) = name
+            .strip_prefix("serve-")
+            .and_then(|s| s.strip_suffix(".json"))
         else {
             continue;
         };
-        let Ok(port) = stem.parse::<u16>() else { continue };
+        let Ok(port) = stem.parse::<u16>() else {
+            continue;
+        };
         let mut pid = None;
         let mut phase = None;
         if let Ok(text) = std::fs::read_to_string(entry.path()) {
@@ -72,24 +77,36 @@ pub fn serve_records(dir: &Path) -> Vec<(u16, Option<i64>, Option<String>)> {
 /// supervisor and the `serve-native` engine both carry `--port N` or a
 /// `serve-<N>.json` record path on their command lines.
 pub fn ports_from_processes() -> Vec<u16> {
-    let Some(ps) = procutil::capture("/bin/ps", &["-axo", "command="], std::time::Duration::from_secs(5))
-    else {
+    let Some(ps) = procutil::capture(
+        "/bin/ps",
+        &["-axo", "command="],
+        std::time::Duration::from_secs(5),
+    ) else {
         return Vec::new();
     };
+    ports_from_ps_output(&ps)
+}
+
+/// The matching half of `ports_from_processes`, separated so the parsing
+/// is testable without spawning anything. `--port` handles `--port N`,
+/// `--port=N`, and runs of spaces; unparseable values are skipped.
+fn ports_from_ps_output(ps: &str) -> Vec<u16> {
     let mut ports: Vec<u16> = Vec::new();
     for line in ps.lines() {
         if !line.contains("server.server") && !line.contains("serve-native") {
             continue;
         }
-        if let Some(pos) = line.find("--port ") {
-            let digits: String = line[pos + 7..]
-                .chars()
-                .take(5)
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(port) = digits.parse::<u16>() {
-                if !ports.contains(&port) {
-                    ports.push(port);
+        let mut search_from = 0;
+        while let Some(rel) = line[search_from..].find("--port") {
+            let pos = search_from + rel;
+            search_from = pos + 6;
+            let rest = &line[pos + 6..];
+            let rest = rest.strip_prefix('=').unwrap_or(rest);
+            if let Some(token) = rest.split_whitespace().next() {
+                if let Ok(port) = token.parse::<u16>() {
+                    if !ports.contains(&port) {
+                        ports.push(port);
+                    }
                 }
             }
         }
@@ -97,7 +114,9 @@ pub fn ports_from_processes() -> Vec<u16> {
         let mut from = 0;
         while let Some(rel) = line[from..].find("serve-") {
             let start = from + rel;
-            let Some(json_rel) = line[start..].find(".json") else { break };
+            let Some(json_rel) = line[start..].find(".json") else {
+                break;
+            };
             let digits: String = line[start + 6..start + json_rel]
                 .chars()
                 .filter(|c| c.is_ascii_digit())
@@ -115,13 +134,16 @@ pub fn ports_from_processes() -> Vec<u16> {
 
 /// Walks the candidate list in priority order, probing each until one
 /// answers with a splash /status. `probe` is injectable for tests. An
-/// explicit port forces that port: no fallback wandering.
+/// explicit port forces that port: no fallback wandering. `budget`
+/// bounds the probing: once it has elapsed, remaining candidates are not
+/// attempted (enumeration above is cheap and still runs).
 pub fn resolve(
     explicit_port: Option<u16>,
     env_port: Option<u16>,
     runtime: Option<&Path>,
     process_ports: Option<Vec<u16>>,
     mut probe: impl FnMut(u16) -> Result<StatusDoc, String>,
+    budget: Duration,
 ) -> Result<Discovered, Vec<Attempt>> {
     let mut candidates: Vec<(u16, String)> = Vec::new();
     let add = |port: u16, source: &str, candidates: &mut Vec<(u16, String)>| {
@@ -155,7 +177,13 @@ pub fn resolve(
     }
 
     let mut attempts: Vec<Attempt> = Vec::new();
+    // Budget the probing only: a probe started just inside the budget
+    // still runs, so the worst case is budget + one fetch deadline.
+    let start = Instant::now();
     for (port, source) in candidates {
+        if start.elapsed() >= budget {
+            break;
+        }
         match probe(port) {
             Ok(doc) => {
                 return Ok(Discovered { port, source, doc });
@@ -175,7 +203,12 @@ mod tests {
     use serde_json::json;
 
     fn ok_doc(port: u16) -> StatusDoc {
-        StatusDoc::parse(&json!({"instance": {"pid": 1, "port": port}}).to_string().into_bytes()).unwrap()
+        StatusDoc::parse(
+            &json!({"instance": {"pid": 1, "port": port}})
+                .to_string()
+                .into_bytes(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -199,10 +232,17 @@ mod tests {
     #[test]
     fn test_explicit_port_forces_no_fallback() {
         let mut probed = Vec::new();
-        let result = resolve(Some(8123), None, None, Some(vec![]), |port| {
-            probed.push(port);
-            Err("refused".to_string())
-        });
+        let result = resolve(
+            Some(8123),
+            None,
+            None,
+            Some(vec![]),
+            |port| {
+                probed.push(port);
+                Err("refused".to_string())
+            },
+            Duration::from_secs(30),
+        );
         assert!(result.is_err());
         assert_eq!(probed, vec![8123]); // only the forced port, no wandering
         let attempts = result.unwrap_err();
@@ -219,14 +259,21 @@ mod tests {
         std::fs::write(dir.path().join("serve-8000.json"), r#"{"pid":1}"#).unwrap();
 
         let mut probed = Vec::new();
-        let result = resolve(None, Some(7000), Some(dir.path()), Some(vec![7777]), |port| {
-            probed.push(port);
-            if port == 7777 {
-                Ok(ok_doc(port))
-            } else {
-                Err("refused".to_string())
-            }
-        });
+        let result = resolve(
+            None,
+            Some(7000),
+            Some(dir.path()),
+            Some(vec![7777]),
+            |port| {
+                probed.push(port);
+                if port == 7777 {
+                    Ok(ok_doc(port))
+                } else {
+                    Err("refused".to_string())
+                }
+            },
+            Duration::from_secs(30),
+        );
         let found = result.unwrap();
         assert_eq!(found.port, 7777);
         assert_eq!(found.source, "process scan");
@@ -235,15 +282,53 @@ mod tests {
 
     #[test]
     fn test_fallback_when_nothing_else() {
-        let result = resolve(None, None, None, Some(vec![]), |port| {
-            if port == 8001 {
-                Ok(ok_doc(port))
-            } else {
-                Err("refused".to_string())
-            }
-        });
+        let result = resolve(
+            None,
+            None,
+            None,
+            Some(vec![]),
+            |port| {
+                if port == 8001 {
+                    Ok(ok_doc(port))
+                } else {
+                    Err("refused".to_string())
+                }
+            },
+            Duration::from_secs(30),
+        );
         let found = result.unwrap();
         assert_eq!(found.port, 8001);
         assert_eq!(found.source, "port list");
+    }
+
+    #[test]
+    fn test_zero_budget_probes_nothing() {
+        let mut probed = Vec::new();
+        let result = resolve(
+            None,
+            Some(7000),
+            None,
+            Some(vec![7777]),
+            |port| {
+                probed.push(port);
+                Ok(ok_doc(port))
+            },
+            Duration::ZERO,
+        );
+        assert!(probed.is_empty());
+        assert!(result.unwrap_err().is_empty());
+    }
+
+    #[test]
+    fn test_ports_from_ps_output() {
+        let ps = "\
+server.server --port 8001
+serve-native --port=8002
+server.server --port  8003
+serve-native --port
+server.server --port abc
+python server.py --port 9999
+";
+        assert_eq!(ports_from_ps_output(ps), vec![8001, 8002, 8003]);
     }
 }

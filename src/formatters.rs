@@ -22,7 +22,7 @@ fn grouped(digits: &str) -> String {
     let mut out = String::with_capacity(n + n / 3 + 1);
     out.push_str(sign);
     for (i, c) in chars.iter().enumerate() {
-        if i > 0 && (n - i) % 3 == 0 {
+        if i > 0 && (n - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(*c);
@@ -46,16 +46,19 @@ pub fn bytes(v: Option<f64>) -> String {
     }
 }
 
-/// Token counts, compact: 999, 1.5K, 2.50M.
+/// Token counts, compact: 999, 1.5K, 2.50M. Units are picked against the
+/// rounded value, so 999.5 reads "1.0K" (not "1000") and 999 999 reads
+/// "1.00M" (not "1000.0K").
 pub fn tokens(v: Option<f64>) -> String {
     let Some(v) = v else { return "—".to_string() };
-    if v >= 1_000_000.0 {
+    if v >= 999_950.0 {
         format!("{:.2}M", v / 1_000_000.0)
-    } else if v >= 1_000.0 {
-        if v % 1_000.0 == 0.0 {
-            format!("{:.0}K", v / 1_000.0)
+    } else if v >= 999.5 {
+        let k = v / 1_000.0;
+        if k.fract() == 0.0 {
+            format!("{:.0}K", k)
         } else {
-            format!("{:.1}K", v / 1_000.0)
+            format!("{:.1}K", k)
         }
     } else {
         format!("{:.0}", v)
@@ -146,8 +149,13 @@ mod tests {
     #[test]
     fn test_tokens() {
         assert_eq!(tokens(Some(999.0)), "999");
+        assert_eq!(tokens(Some(999.4)), "999");
+        assert_eq!(tokens(Some(999.5)), "1.0K");
         assert_eq!(tokens(Some(1_500.0)), "1.5K");
         assert_eq!(tokens(Some(2_000.0)), "2K");
+        assert_eq!(tokens(Some(999_949.0)), "999.9K");
+        assert_eq!(tokens(Some(999_950.0)), "1.00M");
+        assert_eq!(tokens(Some(999_999.0)), "1.00M");
         assert_eq!(tokens(Some(2_500_000.0)), "2.50M");
         assert_eq!(tokens(None), "—");
     }

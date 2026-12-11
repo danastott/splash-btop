@@ -10,8 +10,8 @@ use ratatui::{
 
 use crate::discovery::Attempt;
 use crate::formatters;
-use crate::procutil;
 use crate::logtail::LogRequest;
+use crate::procutil;
 use crate::snapshot::Snapshot;
 use crate::status::StatusDoc;
 
@@ -243,12 +243,42 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         fallback: usize,
     }
     let mut sections = vec![
-        Section { sticky: 85, display: 0, height: server_h, fallback: 0 },
-        Section { sticky: 84, display: 1, height: system_h, fallback: 0 },
-        Section { sticky: 83, display: 2, height: history_h, fallback: 0 },
-        Section { sticky: 70, display: 3, height: cache_h, fallback: 0 },
-        Section { sticky: 80, display: 4, height: requests_h, fallback: 2 },
-        Section { sticky: 62, display: 5, height: server_x_h, fallback: 0 },
+        Section {
+            sticky: 85,
+            display: 0,
+            height: server_h,
+            fallback: 0,
+        },
+        Section {
+            sticky: 84,
+            display: 1,
+            height: system_h,
+            fallback: 0,
+        },
+        Section {
+            sticky: 83,
+            display: 2,
+            height: history_h,
+            fallback: 0,
+        },
+        Section {
+            sticky: 70,
+            display: 3,
+            height: cache_h,
+            fallback: 0,
+        },
+        Section {
+            sticky: 80,
+            display: 4,
+            height: requests_h,
+            fallback: 2,
+        },
+        Section {
+            sticky: 62,
+            display: 5,
+            height: server_x_h,
+            fallback: 0,
+        },
     ];
     sections.retain(|s| s.height > 0);
 
@@ -257,7 +287,7 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
     let mut budget = area.height.saturating_sub(3) as i64; // header 2 + footer 1
     let mut kept_sticky: Vec<i64> = Vec::new();
     let mut order: Vec<&mut Section> = sections.iter_mut().collect();
-    order.sort_by(|a, b| b.sticky.cmp(&a.sticky));
+    order.sort_by_key(|s| std::cmp::Reverse(s.sticky));
     for s in order {
         if (s.height as i64) <= budget {
             budget -= s.height as i64;
@@ -376,7 +406,16 @@ fn render_live_charts(frame: &mut Frame, data: &UiData, area: Rect) {
         if h == 0 {
             break;
         }
-        render_live_chart(frame, data, Rect { y, height: h, ..area }, label);
+        render_live_chart(
+            frame,
+            data,
+            Rect {
+                y,
+                height: h,
+                ..area
+            },
+            label,
+        );
         y += h;
     }
 }
@@ -524,7 +563,7 @@ fn render_scheduler(frame: &mut Frame, data: &UiData, area: Rect) {
     let Some(doc) = &data.snap.status else {
         return;
     };
-    let lines: Vec<Line> = scheduler_lines(data, doc, area.width as usize)
+    let lines: Vec<Line> = scheduler_lines(data, doc, area.height as usize)
         .into_iter()
         .map(Line::from)
         .collect();
@@ -535,7 +574,7 @@ fn render_memory(frame: &mut Frame, data: &UiData, area: Rect) {
     let Some(doc) = &data.snap.status else {
         return;
     };
-    let lines: Vec<Line> = memory_lines(data, doc, area.width as usize)
+    let lines: Vec<Line> = memory_lines(data, doc, area.width as usize, area.height as usize)
         .into_iter()
         .map(Line::from)
         .collect();
@@ -591,80 +630,138 @@ fn render_header(frame: &mut Frame, data: &UiData, area: Rect) {
     let right = p.name.to_string();
     let used: usize = line1.iter().map(|s| s.width()).sum();
     let right_width: usize = right.chars().count();
-    if w >= 72 && (w as usize) > used + right_width + 1 {
+    if w >= 72 && w > used + right_width + 1 {
         line1.push_span(Span::raw(" ".repeat(w - used - right_width)));
         line1.push_span(Span::styled(right, data.style(p.muted, false)));
     }
 
     let mut line2 = Line::default();
     if let Some(doc) = &data.snap.status {
-        let model = doc.served_model().unwrap_or("?");
-        let model_w = if w >= 96 {
-            w.saturating_sub(56)
-        } else if w >= 80 {
-            w.saturating_sub(34)
-        } else {
-            w.saturating_sub(14)
+        // Line 2 is the model cell plus ranked tail segments. The old
+        // fixed reserves (56/34 cols) were smaller than the measured tail
+        // (74-100 cols), so pressure and weights hard-clipped at every
+        // width the dashboard uses. Instead: rank the droppable segments,
+        // keep as many as fit (most important first), and give the model
+        // cell whatever room remains. The operational signals (ready,
+        // pressure) and the separator never drop.
+        const MIN_MODEL: usize = 8;
+        struct Seg {
+            text: String,
+            color: Color,
+            bold: bool,
+            /// 0 never drops; higher ranks drop first under pressure.
+            rank: usize,
         }
-        .max(8);
+        let mut segs: Vec<Seg> = Vec::new();
+        if let Some(ctx) = doc.maximum_context_tokens() {
+            segs.push(Seg {
+                text: format!("ctx {}", formatters::tokens(Some(ctx as f64))),
+                color: p.muted,
+                bold: false,
+                rank: 4,
+            });
+        }
+        let modalities = doc.input_modalities();
+        if !modalities.is_empty() {
+            segs.push(Seg {
+                text: format!(" · {}", modalities.join("+")),
+                color: p.muted,
+                bold: false,
+                rank: 3,
+            });
+        } else if doc.vision() == Some(true) {
+            segs.push(Seg {
+                text: " · vision".to_string(),
+                color: p.muted,
+                bold: false,
+                rank: 3,
+            });
+        }
+        segs.push(Seg {
+            text: "    ".to_string(),
+            color: p.muted,
+            bold: false,
+            rank: 0,
+        });
+        let ready = doc.ready() == Some(true);
+        segs.push(Seg {
+            text: if ready { "ready" } else { "not ready" }.to_string(),
+            color: if ready { p.ok } else { p.crit },
+            bold: true,
+            rank: 0,
+        });
+        if let Some(thermal) = doc.thermal_state() {
+            let color = match thermal {
+                "nominal" => p.ok,
+                "fair" | "serious" => p.warn,
+                _ => p.crit,
+            };
+            segs.push(Seg {
+                text: format!(" · thermal {thermal}"),
+                color,
+                bold: false,
+                rank: 1,
+            });
+        }
+        if let Some(pressure) = doc.memory_pressure() {
+            segs.push(Seg {
+                text: format!(" · pressure {pressure}"),
+                color: if pressure == "normal" {
+                    p.muted
+                } else {
+                    p.warn
+                },
+                bold: false,
+                rank: 0,
+            });
+        }
+        if doc.weights_released() == Some(true) {
+            segs.push(Seg {
+                text: " · weights released (idle)".to_string(),
+                color: p.warn,
+                bold: false,
+                rank: 2,
+            });
+        } else if doc.weights_restoring() == Some(true) {
+            segs.push(Seg {
+                text: " · restoring weights".to_string(),
+                color: p.warn,
+                bold: false,
+                rank: 2,
+            });
+        }
+
+        let width_of = |s: &Seg| s.text.chars().count();
+        let base: usize = segs.iter().filter(|s| s.rank == 0).map(&width_of).sum();
+        // Greedy keep, lowest rank (most important) first; skip what
+        // does not fit.
+        let mut kept: Vec<usize> = Vec::new();
+        let mut used = base;
+        for rank in 1..=4 {
+            for (i, s) in segs.iter().enumerate() {
+                if s.rank == rank && used + width_of(s) <= w {
+                    used += width_of(s);
+                    kept.push(i);
+                }
+            }
+        }
+        // Guarantee the minimum model cell by dropping the least
+        // important kept segments (highest ranks kept last).
+        while w.saturating_sub(used + 2) < MIN_MODEL && !kept.is_empty() {
+            let i = kept.pop().unwrap();
+            used -= width_of(&segs[i]);
+        }
+        let model_w = w.saturating_sub(used + 2).max(MIN_MODEL);
         line2.push_span(Span::styled(
-            format!(" {} ", ellipsize(model, model_w)),
+            format!(
+                " {} ",
+                ellipsize(doc.served_model().unwrap_or("?"), model_w)
+            ),
             data.style(p.accent, true),
         ));
-        if w >= 96 {
-            if let Some(ctx) = doc.maximum_context_tokens() {
-                line2.push_span(Span::styled(
-                    format!("ctx {}", formatters::tokens(Some(ctx as f64))),
-                    data.style(p.muted, false),
-                ));
-            }
-            let modalities = doc.input_modalities();
-            if !modalities.is_empty() {
-                line2.push_span(Span::styled(
-                    format!(" · {}", modalities.join("+")),
-                    data.style(p.muted, false),
-                ));
-            } else if doc.vision() == Some(true) {
-                line2.push_span(Span::styled(" · vision", data.style(p.muted, false)));
-            }
-        }
-        line2.push_span(Span::raw("    "));
-        let ready = doc.ready() == Some(true);
-        line2.push_span(Span::styled(
-            if ready { "ready" } else { "not ready" },
-            data.style(if ready { p.ok } else { p.crit }, true),
-        ));
-        if w >= 80 {
-            if let Some(thermal) = doc.thermal_state() {
-                let color = match thermal {
-                    "nominal" => p.ok,
-                    "fair" | "serious" => p.warn,
-                    _ => p.crit,
-                };
-                line2.push_span(Span::styled(
-                    format!(" · thermal {thermal}"),
-                    data.style(color, false),
-                ));
-            }
-            if let Some(pressure) = doc.memory_pressure() {
-                line2.push_span(Span::styled(
-                    format!(" · pressure {pressure}"),
-                    data.style(
-                        if pressure == "normal" { p.muted } else { p.warn },
-                        false,
-                    ),
-                ));
-            }
-            if doc.weights_released() == Some(true) {
-                line2.push_span(Span::styled(
-                    " · weights released (idle)",
-                    data.style(p.warn, false),
-                ));
-            } else if doc.weights_restoring() == Some(true) {
-                line2.push_span(Span::styled(
-                    " · restoring weights",
-                    data.style(p.warn, false),
-                ));
+        for (i, s) in segs.iter().enumerate() {
+            if s.rank == 0 || kept.contains(&i) {
+                line2.push_span(Span::styled(s.text.clone(), data.style(s.color, s.bold)));
             }
         }
     } else if let Some(err) = &data.snap.fetch_error {
@@ -726,7 +823,7 @@ fn render_server(frame: &mut Frame, data: &UiData, area: Rect) {
             col_width = ((w.saturating_sub(8)) / 2).max(20);
         }
     }
-    let scheduler = scheduler_lines(data, doc, col_width);
+    let scheduler = scheduler_lines(data, doc, area.height as usize);
 
     let mut chosen: Vec<&Vec<Vec<Span>>> = vec![&throughput];
     if columns == 3 {
@@ -743,7 +840,7 @@ fn render_server(frame: &mut Frame, data: &UiData, area: Rect) {
         .unwrap_or(0);
     let col_width = col_width.max(widest + 2);
 
-    let memory = memory_lines(data, doc, col_width);
+    let memory = memory_lines(data, doc, col_width, area.height as usize);
     chosen.push(&memory);
 
     let rows = chosen.iter().map(|c| c.len()).max().unwrap_or(0);
@@ -893,17 +990,16 @@ fn throughput_lines<'a>(data: &UiData, doc: &StatusDoc) -> Vec<Vec<Span<'a>>> {
         out.push(kv_spans(
             data,
             "total",
-            &format!("{} tok", formatters::int(Some(total as f64))),
+            &format!("{} tok", formatters::int(Some(total))),
             data.style(p.label, false),
         ));
     }
     out
 }
 
-fn scheduler_lines<'a>(data: &UiData, doc: &StatusDoc, width: usize) -> Vec<Vec<Span<'a>>> {
+fn scheduler_lines<'a>(data: &UiData, doc: &StatusDoc, max_rows: usize) -> Vec<Vec<Span<'a>>> {
     let p = data.theme;
-    let mut out: Vec<Vec<Span>> = Vec::new();
-    out.push(vec![Span::styled("SCHEDULER", data.style(p.label, true))]);
+    let mut out = vec![vec![Span::styled("SCHEDULER", data.style(p.label, true))]];
     out.push(kv_spans(
         data,
         "queued",
@@ -961,9 +1057,9 @@ fn scheduler_lines<'a>(data: &UiData, doc: &StatusDoc, width: usize) -> Vec<Vec<
             data.style(p.label, false),
         ));
     }
-    if let (Some(active), Some(capacity)) =
-        (doc.connections_active(), doc.connections_capacity())
-    {
+    let mut conn_idx = None;
+    if let (Some(active), Some(capacity)) = (doc.connections_active(), doc.connections_capacity()) {
+        conn_idx = Some(out.len());
         out.push(kv_spans(
             data,
             "conn",
@@ -972,21 +1068,43 @@ fn scheduler_lines<'a>(data: &UiData, doc: &StatusDoc, width: usize) -> Vec<Vec<
         ));
     }
     if let Some(limit) = doc.concurrent_request_limit() {
-        out.push(kv_spans(
-            data,
-            "limit",
-            &format!("concurrent {limit}"),
-            data.style(p.label, false),
-        ));
+        if out.len() + 1 > max_rows {
+            // Over budget — a backlog adds the admission row (10 total).
+            // Fold the static limit into the conn row instead of letting
+            // the last row clip silently; without a conn row, drop it.
+            if let Some(idx) = conn_idx {
+                out[idx].push(Span::styled(
+                    format!(" · limit concurrent {limit}"),
+                    data.style(p.muted, false),
+                ));
+            }
+        } else {
+            out.push(kv_spans(
+                data,
+                "limit",
+                &format!("concurrent {limit}"),
+                data.style(p.label, false),
+            ));
+        }
     }
-    let _ = width;
+    if out.len() > max_rows {
+        out.truncate(max_rows);
+    }
     out
 }
 
-fn memory_lines<'a>(data: &UiData, doc: &StatusDoc, width: usize) -> Vec<Vec<Span<'a>>> {
+fn memory_lines<'a>(
+    data: &UiData,
+    doc: &StatusDoc,
+    width: usize,
+    max_rows: usize,
+) -> Vec<Vec<Span<'a>>> {
     let p = data.theme;
     let mut out: Vec<Vec<Span>> = Vec::new();
-    out.push(vec![Span::styled("METAL MEMORY", data.style(p.label, true))]);
+    out.push(vec![Span::styled(
+        "METAL MEMORY",
+        data.style(p.label, true),
+    )]);
     if let (Some(charged), Some(limit)) = (doc.charged_bytes(), doc.memory_limit_bytes()) {
         if limit > 0.0 {
             let fraction = charged / limit;
@@ -1055,6 +1173,11 @@ fn memory_lines<'a>(data: &UiData, doc: &StatusDoc, width: usize) -> Vec<Vec<Spa
             ));
         }
     }
+    // Rows are in value order; over the column budget, drop from the end
+    // (the lifetime denied counter first) instead of clipping.
+    if out.len() > max_rows {
+        out.truncate(max_rows);
+    }
     out
 }
 
@@ -1063,6 +1186,11 @@ fn memory_lines<'a>(data: &UiData, doc: &StatusDoc, width: usize) -> Vec<Vec<Spa
 fn cache_rows<'a>(data: &UiData, doc: &StatusDoc) -> Vec<Vec<Span<'a>>> {
     let p = data.theme;
     let mut out = vec![vec![Span::styled("CACHE", data.style(p.label, true))]];
+    if doc.disk_writes_gated() {
+        // The gate rides in the title: the disk row's own suffix would
+        // overflow the narrow cache column and clip to " (w".
+        out[0].push(Span::styled("  ! writes gated", data.style(p.crit, true)));
+    }
     if let Some(block) = doc.cache_block_hit_rate() {
         out.push(kv_spans(
             data,
@@ -1093,7 +1221,7 @@ fn cache_rows<'a>(data: &UiData, doc: &StatusDoc) -> Vec<Vec<Span<'a>>> {
     }
     if let (Some(used), Some(limit)) = (doc.disk_used_bytes(), doc.disk_limit_bytes()) {
         if limit > 0.0 {
-            let mut row = kv_spans(
+            let row = kv_spans(
                 data,
                 "disk",
                 &format!(
@@ -1110,12 +1238,6 @@ fn cache_rows<'a>(data: &UiData, doc: &StatusDoc) -> Vec<Vec<Span<'a>>> {
                     false,
                 ),
             );
-            if doc.disk_writes_gated() {
-                row.push(Span::styled(
-                    " (writes gated)",
-                    data.style(p.crit, true),
-                ));
-            }
             out.push(row);
         }
     }
@@ -1180,11 +1302,16 @@ fn render_server_extra(frame: &mut Frame, data: &UiData, area: Rect) {
         formatters::int(Some(data.snap.today_output as f64))
     );
     let mut lines = vec![title];
-    lines.push(Line::from(kv_spans(data, "ane", &ane, data.style(p.label, false))));
+    lines.push(Line::from(kv_spans(
+        data,
+        "ane",
+        &ane,
+        data.style(p.label, false),
+    )));
     lines.push(Line::from(kv_spans(
         data,
         "ssd reads",
-        &formatters::bytes(doc.weights_read_bytes().map(|v| v as f64)),
+        &formatters::bytes(doc.weights_read_bytes()),
         data.style(p.label, false),
     )));
     lines.push(Line::from(kv_spans(
@@ -1208,7 +1335,6 @@ fn render_server_extra(frame: &mut Frame, data: &UiData, area: Rect) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-
 /// Shorten a path under $HOME to `~/…`.
 fn shorten_home(path: &str) -> String {
     if let Some(home) = procutil::home() {
@@ -1223,11 +1349,12 @@ fn shorten_home(path: &str) -> String {
     path.to_string()
 }
 
-
 // MARK: - Requests
 fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
     let p = data.theme;
-    let mut lines: Vec<Line> = Vec::new();
+    if area.width == 0 {
+        return;
+    }
     let active = data
         .snap
         .status
@@ -1242,41 +1369,35 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
             format!("  {} active", active.len())
         },
         data.style(
-            if active.is_empty() {
-                p.muted
-            } else {
-                p.ok
-            },
+            if active.is_empty() { p.muted } else { p.ok },
             !active.is_empty(),
         ),
     ));
-    lines.push(Line::from(title));
+    let title_line = Line::from(title);
 
     if area.height <= 3 {
         // Summary mode: oldest age and the request ledger — the two
         // numbers an operator checks first when the rows won't fit.
-        let mut summary: Vec<Span> = Vec::new();
+        // Ellipsized to one row so it cannot wrap out of the area.
+        let mut summary = String::new();
         let oldest = active.iter().map(|r| r.age_ms).fold(0.0f64, f64::max);
         if !active.is_empty() {
-            summary.push(Span::styled(
-                format!(" · oldest {}", formatters::ms(Some(oldest))),
-                data.style(p.muted, false),
-            ));
+            summary.push_str(&format!(" · oldest {}", formatters::ms(Some(oldest))));
         }
         if let Some(doc) = &data.snap.status {
-            summary.push(Span::styled(
-                format!(
-                    " · {} sub / {} done · {} timed out",
-                    formatters::int(doc.requests_submitted().map(|v| v as f64)),
-                    formatters::int(doc.requests_completed().map(|v| v as f64)),
-                    formatters::int(doc.requests_timed_out().map(|v| v as f64)),
-                ),
-                data.style(p.muted, false),
+            summary.push_str(&format!(
+                " · {} sub / {} done · {} timed out",
+                formatters::int(doc.requests_submitted().map(|v| v as f64)),
+                formatters::int(doc.requests_completed().map(|v| v as f64)),
+                formatters::int(doc.requests_timed_out().map(|v| v as f64)),
             ));
         }
-        lines.push(Line::from(summary));
+        let summary = ellipsize(&summary, area.width.saturating_sub(2) as usize);
         frame.render_widget(
-            Paragraph::new(lines).wrap(Wrap { trim: true }),
+            Paragraph::new(vec![
+                title_line,
+                Line::from(Span::styled(summary, data.style(p.muted, false))),
+            ]),
             area,
         );
         return;
@@ -1290,6 +1411,7 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
             .filter(|v| *v > 0.0)
     });
 
+    let mut active_lines: Vec<Line> = Vec::new();
     for r in active.iter().take(6) {
         // Prefill progress first: while a request prefills its generated
         // count is zero and useless; processed/total prompt tokens are
@@ -1329,16 +1451,16 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
             _ => String::new(),
         };
         let gen = format!("{progress}{priority}");
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("#{}      ", r.id),
-                data.style(p.accent, false),
-            ),
+        active_lines.push(Line::from(vec![
+            Span::styled(format!("#{}      ", r.id), data.style(p.accent, false)),
             Span::styled(
                 format!("{:<9}", r.phase),
                 data.style(if r.phase == "decode" { p.ok } else { p.warn }, false),
             ),
-            Span::raw(format!("in {}", formatters::tokens(Some(r.prompt_tokens as f64)))),
+            Span::raw(format!(
+                "in {}",
+                formatters::tokens(Some(r.prompt_tokens as f64))
+            )),
             Span::styled(gen, data.style(p.muted, false)),
             // The prefill ETA stands out in the theme's accent: it is the
             // one number worth watching while a request loads.
@@ -1347,13 +1469,11 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
                 format!(" · age {}", formatters::ms(Some(r.age_ms))),
                 data.style(p.muted, false),
             ),
-            Span::styled(
-                format!(" · {}", r.kv_mode),
-                data.style(p.muted, false),
-            ),
+            Span::styled(format!(" · {}", r.kv_mode), data.style(p.muted, false)),
         ]));
     }
 
+    let mut finished_lines: Vec<Line> = Vec::new();
     if !data.snap.log_finished.is_empty() {
         let mut head = vec![Span::styled("  finished", data.style(p.muted, false))];
         if let Some(path) = &data.snap.log_path {
@@ -1362,19 +1482,19 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
                 data.style(p.muted, false),
             ));
         }
-        lines.push(Line::from(head));
+        finished_lines.push(Line::from(head));
         for r in data.snap.log_finished.iter().take(4) {
-            lines.push(log_request_line(data, r));
+            finished_lines.push(log_request_line(data, r));
         }
     } else if data.snap.log_path.is_none() {
-        lines.push(Line::from(Span::styled(
+        finished_lines.push(Line::from(Span::styled(
             "  finished: — (no server log; a hand-started server logs to its terminal)",
             data.style(p.muted, false),
         )));
     }
 
-    if let Some(doc) = &data.snap.status {
-        lines.push(Line::from(vec![
+    let counters_line = data.snap.status.as_ref().map(|doc| {
+        Line::from(vec![
             Span::styled("  counters", data.style(p.muted, false)),
             Span::styled(
                 format!(
@@ -1387,21 +1507,62 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
                 ),
                 data.style(p.muted, false),
             ),
-        ]));
+        ])
+    });
+
+    // Wrap-aware budget: Paragraph+Wrap turns a line wider than the
+    // column into two or three physical rows, so budgeting logical lines
+    // silently clipped the tail — the counters ledger and the last active
+    // rows vanished under load, exactly when they are read. Estimate
+    // physical rows per line (with slack for word-boundary wrapping),
+    // fill in priority order — title, then active, counters, finished —
+    // and show what was dropped instead of clipping it invisibly.
+    let col = area.width as usize;
+    let est = |l: &Line| -> usize {
+        let width: usize = l.iter().map(|s| s.width()).sum();
+        if width <= col {
+            1
+        } else {
+            width.div_ceil(col) + 1
+        }
+    };
+    let mut budget = area.height as i64;
+    let mut out = vec![title_line];
+    budget -= est(&out[0]) as i64;
+    let mut dropped = 0usize;
+    let mut candidates = active_lines;
+    if let Some(c) = counters_line {
+        candidates.push(c);
     }
-    // Long counters and finished rows wrap inside the column instead of
-    // hard-clipping mid-word at its edge.
-    frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: true }),
-        area,
-    );
+    candidates.extend(finished_lines);
+    for line in candidates {
+        let h = est(&line) as i64;
+        if h <= budget {
+            budget -= h;
+            out.push(line);
+        } else {
+            dropped += 1;
+        }
+    }
+    if dropped > 0 && budget >= 1 {
+        out.push(Line::from(Span::styled(
+            format!("  … {dropped} more"),
+            data.style(p.muted, false),
+        )));
+    }
+    frame.render_widget(Paragraph::new(out).wrap(Wrap { trim: true }), area);
 }
 
 fn log_request_line<'a>(data: &UiData, r: &LogRequest) -> Line<'a> {
     let p = data.theme;
     let mut spans = vec![
         Span::styled(
-            format!("{:<9}", r.request_id.map(|id| format!("#{id}")).unwrap_or_else(|| "#—".to_string())),
+            format!(
+                "{:<9}",
+                r.request_id
+                    .map(|id| format!("#{id}"))
+                    .unwrap_or_else(|| "#—".to_string())
+            ),
             data.style(p.muted, false),
         ),
         Span::styled(
@@ -1512,12 +1673,7 @@ fn render_system(frame: &mut Frame, data: &UiData, area: Rect) {
                 (_, _) => ("—".to_string(), p.muted, None),
             };
             spans.push(Span::styled(
-                format!(
-                    "{:<7}{:>8} {}",
-                    s.label,
-                    text,
-                    formatters::bar(frac, 6)
-                ),
+                format!("{:<7}{:>8} {}", s.label, text, formatters::bar(frac, 6)),
                 data.style(color, false),
             ));
         }
@@ -1531,13 +1687,12 @@ fn render_system(frame: &mut Frame, data: &UiData, area: Rect) {
 /// with a tab strip on top; Tab / Shift-Tab cycles the series.
 fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
     let p = data.theme;
-    if area.height < 2 {
+    if area.height < 2 || data.history.is_empty() {
         return;
     }
-    let sel = data.history_tab.min(data.history.len().saturating_sub(1));
+    let sel = data.history_tab.min(data.history.len() - 1);
 
-    let mut head: Vec<Span> =
-        vec![Span::styled("HISTORY", data.style(p.label, true))];
+    let mut head: Vec<Span> = vec![Span::styled("HISTORY", data.style(p.label, true))];
     for (i, s) in data.history.iter().enumerate() {
         let label = if i == sel {
             format!(" [{}]", s.label)
@@ -1566,8 +1721,7 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
             SeriesKind::Count => formatters::int(Some(v)),
             _ => formatters::percent(Some(v)),
         };
-        let pk = data
-            .history[sel]
+        let pk = data.history[sel]
             .values
             .iter()
             .filter_map(|v| *v)
@@ -1578,9 +1732,18 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
             SeriesKind::Count => format!(" · peak {}", formatters::int(Some(pk))),
             _ => String::new(),
         };
-        let count = data.history[sel].values.iter().filter(|v| v.is_some()).count();
+        let count = data.history[sel]
+            .values
+            .iter()
+            .filter(|v| v.is_some())
+            .count();
         let avg = if count > 0 {
-            data.history[sel].values.iter().filter_map(|v| *v).sum::<f64>() / count as f64
+            data.history[sel]
+                .values
+                .iter()
+                .filter_map(|v| *v)
+                .sum::<f64>()
+                / count as f64
         } else {
             0.0
         };
@@ -1590,21 +1753,37 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
             SeriesKind::Count => format!(" · avg {:.0}", avg),
             _ => format!(" · avg {}", formatters::percent(Some(avg))),
         };
-        head.push(Span::styled(
-            format!("  · now {now}{peak}{avg_s} · {win}"),
-            data.style(p.muted, false),
-        ));
+        // The stats tail is dropped piece by piece below when the head
+        // line would overflow the column — the tab strip and the
+        // selected tab always stay visible.
+        let mut tail: Vec<String> =
+            vec![format!("  · now {now}"), peak, avg_s, format!(" · {win}")];
+        tail.retain(|t| !t.is_empty());
+        // Drop in priority order (window first, then avg, peak, now).
+        let w = area.width as usize;
+        let base: usize = head.iter().map(|s| s.width()).sum();
+        let mut tail_w: usize = tail.iter().map(|t| t.chars().count()).sum();
+        while base + tail_w > w && !tail.is_empty() {
+            let t = tail.pop().unwrap();
+            tail_w -= t.chars().count();
+        }
+        for t in tail {
+            head.push(Span::styled(t, data.style(p.muted, false)));
+        }
     }
-    frame.render_widget(
-        Paragraph::new(Line::from(head)),
-        Rect { height: 1, ..area },
-    );
+    frame.render_widget(Paragraph::new(Line::from(head)), Rect { height: 1, ..area });
 
     let bar_h = (area.height - 1) as usize;
     let series = &data.history[sel];
     let cols = area.width as usize;
-    let sampled: Vec<Option<f64>> =
-        series.values.iter().rev().take(cols).rev().cloned().collect();
+    let sampled: Vec<Option<f64>> = series
+        .values
+        .iter()
+        .rev()
+        .take(cols)
+        .rev()
+        .cloned()
+        .collect();
     // The right edge is "now": pad the left so short history hugs it.
     let mut values: Vec<Option<f64>> = vec![None; cols.saturating_sub(sampled.len())];
     values.extend(sampled);
@@ -1662,7 +1841,6 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
             buf[pos] = cell;
         }
     }
-
 }
 
 fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
@@ -1679,36 +1857,44 @@ fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
             ("tab", "graph"),
             ("?", "help"),
         ]
-    } else if w >= 80 {
-        vec![
-            ("q", "quit"),
-            ("r", "refresh"),
-            ("?", "help"),
-        ]
     } else {
         vec![("q", "quit"), ("r", "refresh"), ("?", "help")]
     };
     for (key, action) in keys {
         spans.push(Span::styled(key, data.style(p.accent, true)));
-        spans.push(Span::styled(format!(" {action}   "), data.style(p.muted, false)));
+        spans.push(Span::styled(
+            format!(" {action}   "),
+            data.style(p.muted, false),
+        ));
     }
     if data.snap.port.is_some() || data.snap.fetch_error.is_some() {
         let mut right = String::new();
-        if w >= 72 {
-            right.push_str(&format!("{}s", formatters::fixed(Some(data.interval), 1)));
-        }
-        if w >= 90 {
-            if let Some(source) = &data.snap.discovery_source {
-                right.push_str(&format!(" · {source}"));
+        if let Some(err) = &data.snap.fetch_error {
+            // The last-known server is kept while a fetch fails: say what
+            // broke and how stale the data is — "offline" would be wrong,
+            // the server may well be up. The banner outranks the interval
+            // and source for the scarce right-side room.
+            let stale = data
+                .snap
+                .stale_secs
+                .map(|s| format!(" · stale {s}s"))
+                .unwrap_or_default();
+            right.push_str(&format!(" · {}{stale}", ellipsize(err, 40)));
+        } else {
+            if w >= 72 {
+                right.push_str(&format!("{}s", formatters::fixed(Some(data.interval), 1)));
             }
-        }
-        if data.snap.fetch_error.is_some() {
-            right.push_str(" · offline");
-        } else if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(&data.snap.timestamp) {
-            let secs = (chrono::Utc::now() - ts.with_timezone(&chrono::Utc)).num_milliseconds()
-                as f64
-                / 1000.0;
-            right.push_str(&format!(" · updated {:.1}s ago", secs));
+            if w >= 90 {
+                if let Some(source) = &data.snap.discovery_source {
+                    right.push_str(&format!(" · {source}"));
+                }
+            }
+            if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(&data.snap.timestamp) {
+                let secs = (chrono::Utc::now() - ts.with_timezone(&chrono::Utc)).num_milliseconds()
+                    as f64
+                    / 1000.0;
+                right.push_str(&format!(" · updated {:.1}s ago", secs));
+            }
         }
         let used: usize = spans.iter().map(|s| s.width()).sum();
         let right_width: usize = right.chars().count();
@@ -1739,9 +1925,10 @@ fn render_not_found(frame: &mut Frame, data: &UiData, area: Rect) {
         lines.push(Line::raw(""));
     }
     if !data.attempts.is_empty() {
-        lines.push(Line::from(
-            Span::styled("  tried:", data.style(p.label, true)),
-        ));
+        lines.push(Line::from(Span::styled(
+            "  tried:",
+            data.style(p.label, true),
+        )));
         let room = (area.height as usize).saturating_sub(12);
         for attempt in data.attempts.iter().take(room) {
             let pad = 34usize.saturating_sub(attempt.target.chars().count());
@@ -1753,9 +1940,10 @@ fn render_not_found(frame: &mut Frame, data: &UiData, area: Rect) {
         }
         lines.push(Line::raw(""));
     }
-    lines.push(Line::from(
-        Span::styled("  start one with:", data.style(p.label, true)),
-    ));
+    lines.push(Line::from(Span::styled(
+        "  start one with:",
+        data.style(p.label, true),
+    )));
     lines.push(Line::from(Span::styled(
         "  splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M",
         data.style(p.ok, false),
@@ -1791,7 +1979,6 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
     frame.render_widget(block, block_area);
 
     let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::raw(""));
     for (key, action) in [
         ("q", "quit"),
         ("r", "refresh now"),
@@ -1838,8 +2025,7 @@ mod tests {
     /// present and bars for the samples that exist.
     #[test]
     fn test_history_draws_every_series() {
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 6))
-            .unwrap();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 6)).unwrap();
         let snap = Snapshot::default();
         let data = UiData {
             snap: &snap,
@@ -1883,7 +2069,10 @@ mod tests {
         let buffer = term.backend().buffer().clone();
         let content: String = buffer.content.iter().map(|c| c.symbol()).collect();
         for label in ["DECODE", "PREFILL", "CPU", "GPU", "RAM"] {
-            assert!(content.contains(label), "{label} chart missing: {content:?}");
+            assert!(
+                content.contains(label),
+                "{label} chart missing: {content:?}"
+            );
         }
         assert!(
             content.contains("[PREFILL]"),
@@ -1906,9 +2095,11 @@ mod tests {
                  "server":{"ane_ffn_state":"off"}}"#,
         )
         .unwrap();
-        let mut snap = Snapshot::default();
-        snap.port = Some(8000);
-        snap.status = Some(doc);
+        let snap = Snapshot {
+            port: Some(8000),
+            status: Some(doc),
+            ..Default::default()
+        };
         let series = |label, kind| SeriesView {
             label,
             kind,
@@ -1936,13 +2127,10 @@ mod tests {
             history_tab: 0,
             focus: 0,
         };
-        let mut term =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
         term.draw(|frame| render(frame, &data)).unwrap();
         let buffer = term.backend().buffer().clone();
-        let row = |y: u16| -> String {
-            (0..120).map(|x| buffer[(x, y)].symbol()).collect()
-        };
+        let row = |y: u16| -> String { (0..120).map(|x| buffer[(x, y)].symbol()).collect() };
         let (mut live_x, mut history_x) = (None, None);
         let (mut top_title, mut bottom_title) = (None, None);
         for y in 0..30 {
@@ -1970,7 +2158,13 @@ mod tests {
             bottom_title.unwrap_or(0) >= 12,
             "the metric grid fills the bottom"
         );
-        for title in ["THROUGHPUT", "SCHEDULER", "METAL MEMORY", "CACHE", "REQUESTS"] {
+        for title in [
+            "THROUGHPUT",
+            "SCHEDULER",
+            "METAL MEMORY",
+            "CACHE",
+            "REQUESTS",
+        ] {
             assert!(
                 (0..30).any(|y| row(y).contains(title)),
                 "{title} missing from the dashboard"
@@ -2005,12 +2199,9 @@ mod tests {
             history_tab: 0,
             focus: 0,
         };
-        let mut term =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(28, 5)).unwrap();
-        term.draw(|frame| {
-            render_live_charts(frame, &data, frame.area())
-        })
-        .unwrap();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(28, 5)).unwrap();
+        term.draw(|frame| render_live_charts(frame, &data, frame.area()))
+            .unwrap();
         let buffer = term.backend().buffer().clone();
         let content: String = buffer.content.iter().map(|c| c.symbol()).collect();
         for label in ["DECODE", "PREFILL", "GPU", "CPU", "RAM"] {
@@ -2021,8 +2212,7 @@ mod tests {
     /// The SYSTEM panel is a 2-row × 3-col table of current values.
     #[test]
     fn test_system_table_renders_cells() {
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 2))
-            .unwrap();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 2)).unwrap();
         let snap = Snapshot::default();
         let data = UiData {
             snap: &snap,
@@ -2032,12 +2222,36 @@ mod tests {
             help: false,
             attempts: &[],
             history: vec![
-                SeriesView { label: "DECODE", kind: SeriesKind::Speed, values: vec![Some(264.0)] },
-                SeriesView { label: "PREFILL", kind: SeriesKind::Speed, values: vec![Some(1088.0)] },
-                SeriesView { label: "CPU", kind: SeriesKind::Load, values: vec![Some(0.04)] },
-                SeriesView { label: "GPU", kind: SeriesKind::Load, values: vec![Some(0.12)] },
-                SeriesView { label: "RAM", kind: SeriesKind::Load, values: vec![Some(0.89)] },
-                SeriesView { label: "CACHE", kind: SeriesKind::Hit, values: vec![Some(0.99)] },
+                SeriesView {
+                    label: "DECODE",
+                    kind: SeriesKind::Speed,
+                    values: vec![Some(264.0)],
+                },
+                SeriesView {
+                    label: "PREFILL",
+                    kind: SeriesKind::Speed,
+                    values: vec![Some(1088.0)],
+                },
+                SeriesView {
+                    label: "CPU",
+                    kind: SeriesKind::Load,
+                    values: vec![Some(0.04)],
+                },
+                SeriesView {
+                    label: "GPU",
+                    kind: SeriesKind::Load,
+                    values: vec![Some(0.12)],
+                },
+                SeriesView {
+                    label: "RAM",
+                    kind: SeriesKind::Load,
+                    values: vec![Some(0.89)],
+                },
+                SeriesView {
+                    label: "CACHE",
+                    kind: SeriesKind::Hit,
+                    values: vec![Some(0.99)],
+                },
             ],
             history_tab: 0,
             focus: 0,
@@ -2049,23 +2263,24 @@ mod tests {
         for label in ["DECODE", "PREFILL", "CPU", "GPU", "RAM", "CACHE"] {
             assert!(content.contains(label), "{label} cell missing: {content:?}");
         }
-        assert!(content.contains("264/s"), "decode value missing: {content:?}");
+        assert!(
+            content.contains("264/s"),
+            "decode value missing: {content:?}"
+        );
         assert!(content.contains("99%"), "cache value missing: {content:?}");
         // Columns stack by kind: DECODE over PREFILL, GPU over CPU,
         // RAM over CACHE, each pair starting at the same column.
-        let row = |y: u16| -> String {
-            (0..90).map(|x| buffer[(x, y)].symbol()).collect()
-        };
+        let row = |y: u16| -> String { (0..90).map(|x| buffer[(x, y)].symbol()).collect() };
         let (r0, r1) = (row(0), row(1));
-        let at =
-            |line: &str, word: &str| line.find(word).unwrap_or_else(|| panic!("{word} missing: {line:?}"));
+        let at = |line: &str, word: &str| {
+            line.find(word)
+                .unwrap_or_else(|| panic!("{word} missing: {line:?}"))
+        };
         assert_eq!(at(&r0, "DECODE"), at(&r1, "PREFILL"));
         assert_eq!(at(&r0, "GPU"), at(&r1, "CPU"));
         assert_eq!(at(&r0, "RAM"), at(&r1, "CACHE"));
         assert!(at(&r0, "DECODE") < at(&r0, "GPU") && at(&r0, "GPU") < at(&r0, "RAM"));
-        assert!(
-            at(&r1, "PREFILL") < at(&r1, "CPU") && at(&r1, "CPU") < at(&r1, "CACHE")
-        );
+        assert!(at(&r1, "PREFILL") < at(&r1, "CPU") && at(&r1, "CPU") < at(&r1, "CACHE"));
     }
 
     /// The server's column grid holds even when a throughput value runs
@@ -2079,8 +2294,10 @@ mod tests {
                  "http":{"requests":{"active":0,"capacity":32},"connections":{"active":1,"capacity":96}}}"#,
         )
         .unwrap();
-        let mut snap = Snapshot::default();
-        snap.status = Some(doc);
+        let snap = Snapshot {
+            status: Some(doc),
+            ..Default::default()
+        };
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
@@ -2092,14 +2309,11 @@ mod tests {
             history_tab: 0,
             focus: 0,
         };
-        let mut term =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 12)).unwrap();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 12)).unwrap();
         term.draw(|frame| render_server(frame, &data, frame.area()))
             .unwrap();
         let buffer = term.backend().buffer().clone();
-        let row = |y: u16| -> String {
-            (0..120).map(|x| buffer[(x, y)].symbol()).collect()
-        };
+        let row = |y: u16| -> String { (0..120).map(|x| buffer[(x, y)].symbol()).collect() };
         // Byte offsets lie when a row carries a multi-byte glyph (the
         // em-dash of a missing value): compare character columns.
         let start = |word: &str| -> Option<usize> {
@@ -2132,8 +2346,10 @@ mod tests {
                  "state":{"entries":58}}"#,
         )
         .unwrap();
-        let mut snap = Snapshot::default();
-        snap.status = Some(doc);
+        let snap = Snapshot {
+            status: Some(doc),
+            ..Default::default()
+        };
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
@@ -2145,21 +2361,18 @@ mod tests {
             history_tab: 0,
             focus: 0,
         };
-        let mut term =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(75, 8)).unwrap();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(75, 8)).unwrap();
         term.draw(|frame| render_server(frame, &data, frame.area()))
             .unwrap();
         let buffer = term.backend().buffer().clone();
-        let row = |y: u16| -> String {
-            (0..75).map(|x| buffer[(x, y)].symbol()).collect()
-        };
-        let col = |line: &str, word: &str| {
-            line.find(word).map(|b| line[..b].chars().count())
-        };
+        let row = |y: u16| -> String { (0..75).map(|x| buffer[(x, y)].symbol()).collect() };
+        let col = |line: &str, word: &str| line.find(word).map(|b| line[..b].chars().count());
         // The 75-wide pane holds two columns; the itl row's value is
         // wider than the naive half-width grid, so the memory key on
         // that row must not land flush against it.
-        let itl_y = (0..8u16).find(|y| row(*y).contains("itl")).expect("itl row");
+        let itl_y = (0..8u16)
+            .find(|y| row(*y).contains("itl"))
+            .expect("itl row");
         let charged_y = (0..8u16)
             .find(|y| row(*y).contains("charged"))
             .expect("charged row");
@@ -2185,8 +2398,10 @@ mod tests {
                  "volume_available_bytes":1052768477000}}"#,
         )
         .unwrap();
-        let mut snap = Snapshot::default();
-        snap.status = Some(doc);
+        let snap = Snapshot {
+            status: Some(doc),
+            ..Default::default()
+        };
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
@@ -2198,14 +2413,11 @@ mod tests {
             history_tab: 0,
             focus: 0,
         };
-        let mut term =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 6)).unwrap();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 6)).unwrap();
         term.draw(|frame| render_cache(frame, &data, frame.area()))
             .unwrap();
         let buffer = term.backend().buffer().clone();
-        let row = |y: u16| -> String {
-            (0..30).map(|x| buffer[(x, y)].symbol()).collect()
-        };
+        let row = |y: u16| -> String { (0..30).map(|x| buffer[(x, y)].symbol()).collect() };
         assert_eq!(row(0).trim_end(), "CACHE");
         assert!(row(3).contains("9.00M/9.08M"), "reused row: {:?}", row(3));
         assert!(
@@ -2220,4 +2432,195 @@ mod tests {
         );
     }
 
+    /// A backlog adds the waiting and admission rows (10 with the limit).
+    /// Over a 9-row column the static limit folds into the conn row
+    /// instead of the last row clipping away mid-backlog.
+    #[test]
+    fn test_scheduler_folds_limit_under_backlog() {
+        let doc = StatusDoc::parse(
+            br#"{"scheduler":{"queued":1,"prefilling":1,"decoding":2,
+                             "waiting_resources":3},
+                 "admission":{"waiting":2,"oldest_wait_ms":412},
+                 "http":{"requests":{"active":3,"capacity":64},
+                         "connections":{"active":4,"capacity":128}},
+                 "memory_plan":{"budget":{"concurrent_requests":64}}}"#,
+        )
+        .unwrap();
+        let snap = Snapshot::default();
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: vec![],
+            history_tab: 0,
+            focus: 0,
+        };
+        let rows = scheduler_lines(&data, &doc, 9);
+        let lines: Vec<Line> = rows.into_iter().map(Line::from).collect();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 12)).unwrap();
+        term.draw(|frame| frame.render_widget(Paragraph::new(lines), frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let row = |y: u16| -> String { (0..60).map(|x| buffer[(x, y)].symbol()).collect() };
+        let used = (0..12u16).filter(|y| !row(*y).trim().is_empty()).count();
+        assert!(used <= 9, "the column budget holds: {used} rows used");
+        let content: String = (0..12u16).map(row).collect::<Vec<_>>().join("\n");
+        assert!(
+            content.contains("admission"),
+            "the live backlog signal stays: {content:?}"
+        );
+        assert!(
+            content.contains("limit concurrent 64"),
+            "the limit survives, folded or not: {content:?}"
+        );
+    }
+
+    /// At dashboard widths the full tail (ctx, modalities, ready,
+    /// thermal, pressure, weights) is longer than the old fixed reserve:
+    /// droppable segments yield so pressure — longest exactly when it
+    /// matters — never clips off the line.
+    #[test]
+    fn test_header_keeps_pressure_at_dashboard_width() {
+        let doc = StatusDoc::parse(
+            br#"{"instance":{"model":"unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"},
+                 "ready":true,
+                 "maximum_context_tokens":1048576,
+                 "memory_pressure":"critical",
+                 "thermal_state":"nominal",
+                 "weights":{"released":true},
+                 "input_modalities":["text","image","pdf"]}"#,
+        )
+        .unwrap();
+        let snap = Snapshot {
+            port: Some(8000),
+            status: Some(doc),
+            ..Default::default()
+        };
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: vec![],
+            history_tab: 0,
+            focus: 0,
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(104, 4)).unwrap();
+        term.draw(|frame| {
+            render_header(
+                frame,
+                &data,
+                Rect {
+                    height: 2,
+                    ..frame.area()
+                },
+            )
+        })
+        .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let line2: String = (0..104).map(|x| buffer[(x, 1)].symbol()).collect();
+        assert!(
+            line2.contains("pressure critical"),
+            "pressure clips no more: {line2:?}"
+        );
+        assert!(line2.contains("ready"), "ready stays: {line2:?}");
+    }
+
+    /// The head's stats tail yields to the tab strip at narrow widths:
+    /// window, avg and peak drop first, now is the last stat to go, and
+    /// the selected tab always stays visible.
+    #[test]
+    fn test_history_head_stats_yield_to_tabs() {
+        let labels = [
+            "DECODE", "PREFILL", "GPU", "CPU", "RAM", "CACHE", "TTFT", "ITL", "QUEUE", "MEM",
+        ];
+        let history: Vec<SeriesView> = labels
+            .iter()
+            .map(|l| SeriesView {
+                label: l,
+                kind: SeriesKind::Speed,
+                values: vec![Some(100.0), Some(200.0)],
+            })
+            .collect();
+        let snap = Snapshot::default();
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history,
+            history_tab: 0,
+            focus: 0,
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 6)).unwrap();
+        term.draw(|frame| render_history(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let head: String = (0..80).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert!(
+            head.contains("[DECODE]"),
+            "the selected tab stays: {head:?}"
+        );
+        assert!(head.contains("MEM"), "the tab strip fits: {head:?}");
+        assert!(
+            head.contains("now 200"),
+            "now is the last stat kept: {head:?}"
+        );
+        assert!(!head.contains("peak"), "peak yields first: {head:?}");
+        assert!(!head.contains("avg"), "avg yields with it: {head:?}");
+    }
+
+    /// Under a cramped column the panel budgets wrapped rows in priority
+    /// order (title > active > counters > finished) and shows what it
+    /// dropped instead of silently clipping the ledger away.
+    #[test]
+    fn test_requests_budget_shows_dropped_count() {
+        let doc = StatusDoc::parse(
+            br#"{"requests":{"submitted":2854,"completed":2819,"cancelled":35,
+                 "timed_out":7,"failed":0}}"#,
+        )
+        .unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            ..Default::default()
+        };
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: vec![],
+            history_tab: 0,
+            focus: 0,
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 6)).unwrap();
+        term.draw(|frame| render_requests(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let content: String = (0..6u16)
+            .map(|y| (0..30).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            content.contains("counters"),
+            "the ledger survives: {content:?}"
+        );
+        assert!(
+            content.contains("… 1 more"),
+            "the drop is visible, not silent: {content:?}"
+        );
+        assert!(
+            !content.contains("no server log"),
+            "the finished note yielded to the ledger: {content:?}"
+        );
+    }
 }

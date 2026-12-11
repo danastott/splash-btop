@@ -63,7 +63,14 @@ impl Today {
 
     fn save(&self) {
         let Some(path) = state_path() else { return };
-        let Ok(json) = serde_json::to_string(self) else { return };
-        let _ = std::fs::write(path, json);
+        let Ok(json) = serde_json::to_string(self) else {
+            return;
+        };
+        // Atomic like config's save_to: a crash mid-write must not truncate
+        // the state file, which would read back as base=0.
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 }

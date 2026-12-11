@@ -9,10 +9,17 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+/// Cap on each per-address connect attempt, so a hung address cannot eat
+/// the whole timeout before the next one is tried.
+const CONNECT_CAP: Duration = Duration::from_secs(2);
+
 #[derive(Debug)]
 pub enum HttpError {
     Connect(String),
     Timeout,
+    /// The server accepted the connection but closed it without sending
+    /// anything back.
+    Closed,
     Status(u16),
     Bad(String),
 }
@@ -22,6 +29,7 @@ impl std::fmt::Display for HttpError {
         match self {
             HttpError::Connect(why) => write!(f, "connection failed: {why}"),
             HttpError::Timeout => write!(f, "timed out"),
+            HttpError::Closed => write!(f, "server closed without a response"),
             HttpError::Status(code) => write!(f, "HTTP {code}"),
             HttpError::Bad(why) => write!(f, "{why}"),
         }
@@ -46,7 +54,11 @@ pub fn get(url: &str, timeout: Duration) -> Result<Response, HttpError> {
         None => (rest, "/"),
     };
     let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| HttpError::Bad("bad port".to_string()))?),
+        Some((h, p)) => (
+            h,
+            p.parse::<u16>()
+                .map_err(|_| HttpError::Bad("bad port".to_string()))?,
+        ),
         None => (authority, 80),
     };
 
@@ -60,7 +72,7 @@ pub fn get(url: &str, timeout: Duration) -> Result<Response, HttpError> {
 
     let mut last_error = String::from("no address");
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(2))) {
+        match TcpStream::connect_timeout(&addr, timeout.min(CONNECT_CAP)) {
             Ok(stream) => {
                 stream.set_read_timeout(Some(timeout)).ok();
                 match exchange(stream, host, port, path, timeout) {
@@ -97,12 +109,36 @@ fn exchange(
          User-Agent: splash-btop\r\nAccept: application/json\r\n\
          Connection: close\r\n\r\n"
     );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|_| HttpError::Connect("send failed".to_string()))?;
+    // Bound the send as well as the read: a full send buffer must not
+    // block past every timeout.
+    stream.set_write_timeout(Some(timeout)).ok();
+    stream.write_all(request.as_bytes()).map_err(|e| {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) {
+            HttpError::Timeout
+        } else if matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::NotConnected
+        ) {
+            // The peer tore the connection down before it would answer:
+            // the same "closed without a response" as a clean EOF.
+            HttpError::Closed
+        } else {
+            HttpError::Connect("send failed".to_string())
+        }
+    })?;
 
-    // Overall deadline; per-read timeouts are set by the caller.
-    let overall = Duration::from_secs(timeout.as_secs().saturating_mul(2) + 2);
+    // Overall deadline for the read loop, from the timeouts actually in
+    // play: a connect burns at most CONNECT_CAP, one read blocks at most
+    // `timeout`, plus a 1 s margin for scheduling. The response is a few
+    // KB on loopback, so this is generous without cutting a slow-but-alive
+    // server off mid-body. (The old 2*as_secs()+2 truncated sub-second
+    // timeouts and was far too generous.)
+    let overall = timeout.min(CONNECT_CAP) + timeout + Duration::from_secs(1);
     let start = std::time::Instant::now();
     let mut data: Vec<u8> = Vec::new();
     let mut buf = [0u8; 16_384];
@@ -122,6 +158,19 @@ fn exchange(
             {
                 return Err(HttpError::Timeout)
             }
+            Err(ref e)
+                if data.is_empty()
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::NotConnected
+                    ) =>
+            {
+                // The peer reset the connection before answering anything:
+                // "closed without a response", not a failed transfer.
+                return Err(HttpError::Closed);
+            }
             Err(e) => return Err(HttpError::Connect(e.to_string())),
         }
         if start.elapsed() > overall {
@@ -129,7 +178,9 @@ fn exchange(
         }
     }
     if data.is_empty() {
-        return Err(HttpError::Timeout);
+        // The server accepted and closed without answering; that is not a
+        // timeout.
+        return Err(HttpError::Closed);
     }
 
     // Split headers from body.
@@ -215,7 +266,11 @@ mod tests {
         let (port, handle) = spawn_server(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":true}".to_vec(),
         );
-        let resp = get(&format!("http://127.0.0.1:{port}/status"), Duration::from_secs(2)).unwrap();
+        let resp = get(
+            &format!("http://127.0.0.1:{port}/status"),
+            Duration::from_secs(2),
+        )
+        .unwrap();
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"{\"ok\":true}");
         handle.join().unwrap();
@@ -227,26 +282,50 @@ mod tests {
                        5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
             .to_vec();
         let (port, handle) = spawn_server(chunked);
-        let resp = get(&format!("http://127.0.0.1:{port}/x"), Duration::from_secs(2)).unwrap();
+        let resp = get(
+            &format!("http://127.0.0.1:{port}/x"),
+            Duration::from_secs(2),
+        )
+        .unwrap();
         assert_eq!(resp.body, b"hello world");
         handle.join().unwrap();
     }
 
     #[test]
     fn test_get_non_200() {
-        let (port, handle) = spawn_server(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".to_vec());
-        let resp = get(&format!("http://127.0.0.1:{port}/x"), Duration::from_secs(2)).unwrap();
+        let (port, handle) =
+            spawn_server(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".to_vec());
+        let resp = get(
+            &format!("http://127.0.0.1:{port}/x"),
+            Duration::from_secs(2),
+        )
+        .unwrap();
         assert_eq!(resp.status, 404);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_get_server_closes_without_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream); // close without sending anything
+            }
+        });
+        let err = get(
+            &format!("http://127.0.0.1:{port}/x"),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert!(matches!(err, HttpError::Closed));
         handle.join().unwrap();
     }
 
     #[test]
     fn test_dechunk() {
         assert_eq!(dechunk(b"5\r\nhello\r\n0\r\n\r\n").unwrap(), b"hello");
-        assert_eq!(
-            dechunk(b"a\r\n0123456789\r\n0\r\n").unwrap(),
-            b"0123456789"
-        );
+        assert_eq!(dechunk(b"a\r\n0123456789\r\n0\r\n").unwrap(), b"0123456789");
         assert!(dechunk(b"zz\r\nnope").is_err());
     }
 }

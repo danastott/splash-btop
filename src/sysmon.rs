@@ -21,6 +21,10 @@ pub struct SysMon {
     /// GPU service handle from the startup walk; 0 until found.
     gpu_entry: IoHandle,
     gpu_walked: bool,
+    /// Samples taken since the last walk while the handle stayed 0: the
+    /// depth-capped walk or a transient IOKit failure must not pin GPU to
+    /// None for the whole session, so it retries every 10 samples.
+    gpu_misses: u32,
 }
 
 impl SysMon {
@@ -30,14 +34,13 @@ impl SysMon {
             first: true,
             gpu_entry: 0,
             gpu_walked: false,
+            gpu_misses: 0,
         }
     }
 
     pub fn sample(&mut self) -> Usage {
         self.system.refresh_cpu_usage();
         self.system.refresh_memory();
-        self.system
-            .refresh_processes(sysinfo::ProcessesToUpdate::All, true);
         // sysinfo's cpu_usage() is a 0...100 percentage per CPU; Usage
         // carries a 0...1 fraction.
         let cpu = if self.first {
@@ -49,9 +52,7 @@ impl SysMon {
                 None
             } else {
                 Some(
-                    cpus.iter()
-                        .map(|c| c.cpu_usage() as f64)
-                        .sum::<f64>()
+                    cpus.iter().map(|c| c.cpu_usage() as f64).sum::<f64>()
                         / cpus.len() as f64
                         / 100.0,
                 )
@@ -60,9 +61,14 @@ impl SysMon {
         Usage {
             cpu,
             gpu: {
-                if !self.gpu_walked {
-                    self.gpu_walked = true;
-                    self.gpu_entry = find_gpu_entry();
+                if self.gpu_entry == 0 {
+                    if !self.gpu_walked || self.gpu_misses >= 10 {
+                        self.gpu_walked = true;
+                        self.gpu_misses = 0;
+                        self.gpu_entry = find_gpu_entry();
+                    } else {
+                        self.gpu_misses += 1;
+                    }
                 }
                 gpu_fraction(self.gpu_entry)
             },
@@ -70,7 +76,6 @@ impl SysMon {
             memory_total: Some(self.system.total_memory()),
         }
     }
-
 }
 
 impl Usage {
@@ -229,7 +234,7 @@ fn gpu_with_stats(
         let mut children = IoOwned(0);
         if IORegistryEntryGetChildIterator(
             entry.0,
-            b"IOService\0".as_ptr() as *const c_char,
+            c"IOService".as_ptr() as *const c_char,
             &mut children.0,
         ) != KERN_SUCCESS
         {
@@ -310,7 +315,10 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(200));
         let u = m.sample();
         let cpu = u.cpu.expect("the second sample has a CPU figure");
-        assert!((0.0..=1.0).contains(&cpu), "cpu fraction out of range: {cpu}");
+        assert!(
+            (0.0..=1.0).contains(&cpu),
+            "cpu fraction out of range: {cpu}"
+        );
         assert!(u.memory_used.unwrap() > 0);
         assert!(u.memory_total.unwrap() > 0);
     }

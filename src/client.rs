@@ -25,15 +25,12 @@ const TIMEOUT: Duration = Duration::from_millis(2500);
 /// port must not be mistaken for a splash server (the `instance` block
 /// check splashmenubar's StatusClient makes).
 pub fn fetch_status(port: u16) -> Result<StatusDoc, HttpError> {
-    let resp = http::get(
-        &format!("http://127.0.0.1:{port}/status"),
-        TIMEOUT,
-    )?;
+    let resp = http::get(&format!("http://127.0.0.1:{port}/status"), TIMEOUT)?;
     if resp.status != 200 {
         return Err(HttpError::Status(resp.status));
     }
-    let doc = StatusDoc::parse(&resp.body)
-        .map_err(|e| HttpError::Bad(format!("status JSON: {e}")))?;
+    let doc =
+        StatusDoc::parse(&resp.body).map_err(|e| HttpError::Bad(format!("status JSON: {e}")))?;
     if !doc.is_splash() {
         return Err(HttpError::Bad(format!(
             "port {port} answered, but not with splash /status"
@@ -43,10 +40,7 @@ pub fn fetch_status(port: u16) -> Result<StatusDoc, HttpError> {
 }
 
 pub fn fetch_models(port: u16) -> Result<Vec<ModelInfo>, HttpError> {
-    let resp = http::get(
-        &format!("http://127.0.0.1:{port}/v1/models"),
-        TIMEOUT,
-    )?;
+    let resp = http::get(&format!("http://127.0.0.1:{port}/v1/models"), TIMEOUT)?;
     if resp.status != 200 {
         return Err(HttpError::Status(resp.status));
     }

@@ -5,7 +5,7 @@
 //! to the events the TUI shows.
 
 use std::collections::BTreeMap;
-use std::fs::{File, metadata};
+use std::fs::{metadata, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use crate::discovery;
 use crate::procutil;
 
 /// One request parsed from a splash server log.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LogRequest {
     pub request_id: Option<i64>,
     pub is_started: bool,
@@ -59,6 +59,9 @@ const EVENT_CAP: usize = 6;
 const OPEN_CAP: usize = 32;
 const FIRST_READ_BYTES: u64 = 256 * 1024;
 const POLL_READ_CAP: u64 = 1024 * 1024;
+/// One line may not outgrow this: an unterminated line (a progress-bar \r
+/// stream, binary noise) must not grow the partial buffer without bound.
+const PARTIAL_LINE_CAP: usize = 1024 * 1024;
 
 pub struct RequestLog {
     finished: Vec<LogRequest>, // newest first
@@ -69,6 +72,9 @@ pub struct RequestLog {
     inode: Option<u64>,
     offset: u64,
     partial: Vec<u8>,
+    /// Set when an unterminated line outgrew PARTIAL_LINE_CAP: discard up
+    /// to the next newline before parsing again.
+    skip_until_newline: bool,
     synthetic_id: i64,
 }
 
@@ -89,6 +95,7 @@ impl RequestLog {
             inode: None,
             offset: 0,
             partial: Vec::new(),
+            skip_until_newline: false,
             synthetic_id: -1,
         }
     }
@@ -108,8 +115,8 @@ impl RequestLog {
     /// Points the tail at an explicit log file (--log).
     pub fn use_log(&mut self, path: PathBuf) {
         self.handle = None;
-        self.source_path = Some(path.clone());  // remembered even before it exists
-        self.open_log(&path, false);
+        self.source_path = Some(path.clone()); // remembered even before it exists
+        self.open_log(&path, true);
     }
 
     /// Reads whatever the log grew since the last poll.
@@ -117,7 +124,7 @@ impl RequestLog {
         if self.handle.is_none() {
             if let Some(path) = self.source_path.clone() {
                 // Retry the explicit --log file until it exists.
-                self.open_log(&path, false);
+                self.open_log(&path, true);
             } else {
                 for path in Self::candidate_paths() {
                     if path.exists() {
@@ -131,8 +138,8 @@ impl RequestLog {
             return;
         };
 
-        // Rotation: a new file at the same path starts fresh (its recent
-        // tail is read so the panel is not empty after a restart).
+        // Rotation: a new file at the same path starts fresh. Its head is
+        // read, which is the recent content here because the file is new.
         if let Ok(attrs) = metadata(&url) {
             let inode = attrs.ino();
             if let Some(opened) = self.inode {
@@ -152,8 +159,13 @@ impl RequestLog {
         let size = metadata(&url).map(|m| m.size()).unwrap_or(0);
         if size <= self.offset {
             if size < self.offset {
-                self.offset = 0; // truncated
+                // Truncated (copytruncate rotation): the open requests'
+                // Done lines will never arrive, so start the panel over.
+                self.offset = 0;
                 self.partial.clear();
+                self.skip_until_newline = false;
+                self.open.clear();
+                self.finished.clear();
             }
             return;
         }
@@ -166,13 +178,12 @@ impl RequestLog {
         }
         let mut buf = vec![0u8; (size - self.offset) as usize];
         match current.read(&mut buf) {
-            Ok(0) => return,
-            Ok(n) => {
+            Ok(n) if n > 0 => {
                 buf.truncate(n);
                 self.offset += n as u64;
                 self.ingest(&buf);
             }
-            Err(_) => {}
+            _ => {}
         }
     }
 
@@ -183,7 +194,7 @@ impl RequestLog {
     /// Open (started, not yet done) requests, highest id first.
     pub fn open(&self) -> Vec<LogRequest> {
         let mut out: Vec<LogRequest> = self.open.values().cloned().collect();
-        out.sort_by(|a, b| b.request_id.unwrap_or(0).cmp(&a.request_id.unwrap_or(0)));
+        out.sort_by_key(|r| std::cmp::Reverse(r.request_id.unwrap_or(0)));
         out
     }
 
@@ -201,6 +212,7 @@ impl RequestLog {
         self.source_path = Some(path.to_path_buf());
         self.inode = Some(attrs.ino());
         self.partial.clear();
+        self.skip_until_newline = false;
         let size = attrs.size();
         if from_end && size > FIRST_READ_BYTES {
             self.offset = size - FIRST_READ_BYTES;
@@ -234,9 +246,27 @@ impl RequestLog {
     fn ingest(&mut self, data: &[u8]) {
         self.partial.extend_from_slice(data);
         // Split on newlines; the last piece is the incomplete tail, kept
-        // for the next poll.
+        // for the next poll. An unterminated line that outgrows the cap is
+        // garbage: drop it and stay armed until the next newline, so the
+        // buffer cannot grow without bound.
         let mut start = 0;
-        for i in 0..self.partial.len() {
+        if self.skip_until_newline {
+            match self.partial.iter().position(|&b| b == b'\n') {
+                Some(i) => {
+                    start = i + 1;
+                    self.skip_until_newline = false;
+                }
+                None => {
+                    if self.partial.len() > PARTIAL_LINE_CAP {
+                        self.partial.clear();
+                    }
+                    return;
+                }
+            }
+        }
+        let len = self.partial.len();
+        let mut i = start;
+        while i < len {
             if self.partial[i] == b'\n' {
                 if let Ok(text) = std::str::from_utf8(&self.partial[start..i]) {
                     let text = text.to_string();
@@ -244,8 +274,13 @@ impl RequestLog {
                 }
                 start = i + 1;
             }
+            i += 1;
         }
         self.partial.drain(..start);
+        if self.partial.len() > PARTIAL_LINE_CAP {
+            self.partial.clear();
+            self.skip_until_newline = true;
+        }
     }
 
     fn apply_line(&mut self, line: &str) {
@@ -339,9 +374,10 @@ pub fn parse_line(line: &str) -> Parsed {
     let mut clock: Option<String> = None;
     if trimmed.len() > 9
         && trimmed.as_bytes()[8] == b' '
-        && trimmed[..8].chars().enumerate().all(|(i, c)| {
-            (i % 3 == 2 && c == ':') || c.is_ascii_digit()
-        })
+        && trimmed[..8]
+            .chars()
+            .enumerate()
+            .all(|(i, c)| (i % 3 == 2 && c == ':') || c.is_ascii_digit())
     {
         clock = Some(trimmed[..8].to_string());
         body = &trimmed[9..];
@@ -470,26 +506,6 @@ fn request_id(segments: &[&str]) -> Option<i64> {
     None
 }
 
-// LogRequest needs Default for the retry shortcut above.
-impl Default for LogRequest {
-    fn default() -> Self {
-        LogRequest {
-            request_id: None,
-            is_started: false,
-            clock: None,
-            input: None,
-            cached: None,
-            deduplicated: None,
-            output: None,
-            ttft_seconds: None,
-            tokens_per_second: None,
-            tokens_per_cycle: None,
-            retried: false,
-        }
-    }
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,5 +613,91 @@ mod tests {
         assert_eq!(tail.finished()[0].output, Some(50));
         assert_eq!(tail.finished()[0].tokens_per_second, Some(200.0));
         assert!((tail.finished()[0].estimated_seconds().unwrap() - 0.75).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_use_log_seeds_recent_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("server.log");
+        // Larger than FIRST_READ_BYTES, so only the recent tail is read.
+        let mut file = std::fs::File::create(&log).unwrap();
+        let filler = "filler line with no grammar\n";
+        let mut written = 0u64;
+        while written < FIRST_READ_BYTES + 1024 {
+            written += file.write(filler.as_bytes()).unwrap() as u64;
+        }
+        writeln!(file, "09:00:00 Ready · model · context 256K").unwrap();
+        let size = file.metadata().unwrap().len();
+
+        let mut tail = RequestLog::new();
+        tail.use_log(log);
+        // Seeded from the end: the offset sits at the file's end and the
+        // Ready line there parsed.
+        assert_eq!(tail.offset, size);
+        assert!(tail.events().iter().any(|e| e.kind == "ready"));
+    }
+
+    #[test]
+    fn test_truncate_resets_state_and_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("server.log");
+        let mut tail = RequestLog::new();
+        tail.use_log(log.clone());
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&log)
+            .unwrap();
+        writeln!(file, "09:00:00 Started · request 5 · input 100").unwrap();
+        writeln!(
+            file,
+            "09:00:05 Done · request 5 · input 100 · output 50 · TTFT 0.5s · 200 tok/s"
+        )
+        .unwrap();
+        // A second request that never completes: the truncate reset must
+        // clear this open entry too, not just the finished list.
+        writeln!(file, "09:00:06 Started · request 6 · input 100").unwrap();
+        tail.poll();
+        assert_eq!(tail.open().len(), 1);
+        assert_eq!(tail.finished().len(), 1);
+
+        // copytruncate: the file shrinks below the tail's offset.
+        drop(file);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&log)
+            .unwrap();
+        tail.poll();
+        assert!(tail.open().is_empty());
+        assert!(tail.finished().is_empty());
+        assert_eq!(tail.offset, 0);
+
+        // Tailing resumes from the new head.
+        writeln!(file, "09:00:00 Started · request 7 · input 100").unwrap();
+        tail.poll();
+        assert_eq!(tail.open().len(), 1);
+    }
+
+    #[test]
+    fn test_partial_buffer_capped_on_unterminated_lines() {
+        let mut tail = RequestLog::new();
+        // A progress-bar style stream: more than the cap, no newline.
+        tail.ingest(&"x".repeat(PARTIAL_LINE_CAP + 1024).into_bytes());
+        assert!(tail.partial.len() <= PARTIAL_LINE_CAP);
+        assert!(tail.skip_until_newline);
+        assert!(tail.finished().is_empty());
+
+        // Still armed and bounded while the garbage keeps coming.
+        tail.ingest(&"y".repeat(PARTIAL_LINE_CAP + 10).into_bytes());
+        assert!(tail.partial.len() <= PARTIAL_LINE_CAP);
+        assert!(tail.skip_until_newline);
+
+        // The next newline disarms the skip; the line after it parses.
+        tail.ingest("\n09:00:00 Ready · model · context 256K\n".as_bytes());
+        assert!(!tail.skip_until_newline);
+        assert!(tail.partial.is_empty());
+        assert!(tail.events().iter().any(|e| e.kind == "ready"));
     }
 }

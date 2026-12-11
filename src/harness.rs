@@ -51,26 +51,75 @@ pub struct Harness {
 }
 
 pub const HARNESS_CATALOG: &[Harness] = &[
-    Harness { id: "claude", name: "Claude Code", binary: "claude" },
-    Harness { id: "codex", name: "Codex", binary: "codex" },
-    Harness { id: "pi", name: "pi", binary: "pi" },
-    Harness { id: "omp", name: "omp", binary: "omp" },
-    Harness { id: "hermes", name: "Hermes", binary: "hermes" },
-    Harness { id: "opencode", name: "OpenCode", binary: "opencode" },
-    Harness { id: "copilot", name: "Copilot CLI", binary: "copilot" },
-    Harness { id: "droid", name: "Droid", binary: "droid" },
-    Harness { id: "grok", name: "Grok Build", binary: "grok" },
-    Harness { id: "kilo", name: "Kilo", binary: "kilo" },
-    Harness { id: "kimi", name: "Kimi Code", binary: "kimi" },
-    Harness { id: "mastracode", name: "Mastra Code", binary: "mastracode" },
-    Harness { id: "qwen", name: "Qwen Code", binary: "qwen" },
+    Harness {
+        id: "claude",
+        name: "Claude Code",
+        binary: "claude",
+    },
+    Harness {
+        id: "codex",
+        name: "Codex",
+        binary: "codex",
+    },
+    Harness {
+        id: "pi",
+        name: "pi",
+        binary: "pi",
+    },
+    Harness {
+        id: "omp",
+        name: "omp",
+        binary: "omp",
+    },
+    Harness {
+        id: "hermes",
+        name: "Hermes",
+        binary: "hermes",
+    },
+    Harness {
+        id: "opencode",
+        name: "OpenCode",
+        binary: "opencode",
+    },
+    Harness {
+        id: "copilot",
+        name: "Copilot CLI",
+        binary: "copilot",
+    },
+    Harness {
+        id: "droid",
+        name: "Droid",
+        binary: "droid",
+    },
+    Harness {
+        id: "grok",
+        name: "Grok Build",
+        binary: "grok",
+    },
+    Harness {
+        id: "kilo",
+        name: "Kilo",
+        binary: "kilo",
+    },
+    Harness {
+        id: "kimi",
+        name: "Kimi Code",
+        binary: "kimi",
+    },
+    Harness {
+        id: "mastracode",
+        name: "Mastra Code",
+        binary: "mastracode",
+    },
+    Harness {
+        id: "qwen",
+        name: "Qwen Code",
+        binary: "qwen",
+    },
 ];
 
 /// The harness ids with a portable reader, in panel order.
-pub const READABLE: &[&str] = &[
-    "claude", "codex", "opencode", "pi", "hermes", "omp", "kilo",
-];
-
+pub const READABLE: &[&str] = &["claude", "codex", "opencode", "pi", "hermes", "omp", "kilo"];
 
 /// The status of one harness by id (HARNESS_CATALOG's ids).
 /// Harnesses without a portable reader report NotConfigured.
@@ -96,10 +145,8 @@ pub fn all_states(
     target: &HarnessTarget,
     home: Option<&Path>,
 ) -> Vec<(String, String, HarnessConfigState)> {
-    let names: std::collections::HashMap<&str, &str> = HARNESS_CATALOG
-        .iter()
-        .map(|h| (h.id, h.name))
-        .collect();
+    let names: std::collections::HashMap<&str, &str> =
+        HARNESS_CATALOG.iter().map(|h| (h.id, h.name)).collect();
     READABLE
         .iter()
         .map(|id| {
@@ -114,12 +161,55 @@ pub fn all_states(
 
 // MARK: - Shared helpers
 
+/// Normalizes a URL for the Connected comparison: trims, lowercases the
+/// scheme and host, treats `localhost` as `127.0.0.1`, and strips
+/// trailing `/`s. Only the comparison uses this — a configured URL is
+/// still reported back as the config spells it.
+fn normalize_url(url: &str) -> String {
+    let url = url.trim();
+    let (scheme, rest) = match url.split_once("://") {
+        Some((s, r)) => (format!("{}://", s.to_ascii_lowercase()), r),
+        None => (String::new(), url),
+    };
+    // The authority ends at the first path, query, or fragment marker.
+    let cut = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(cut);
+    // Host with an optional all-digit :port; anything else after the
+    // last colon (a bare IPv6 literal, say) stays part of the host.
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => (h, Some(p)),
+        _ => (authority, None),
+    };
+    let host = if host.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1".to_string()
+    } else {
+        host.to_ascii_lowercase()
+    };
+    match port {
+        Some(p) => format!("{scheme}{host}:{p}{}", tail.trim_end_matches('/')),
+        None => format!("{scheme}{host}{}", tail.trim_end_matches('/')),
+    }
+}
+
+/// True when `url` points at the same server as `expected`, ignoring
+/// spelling differences (see `normalize_url`).
+fn url_eq(url: &str, expected: &str) -> bool {
+    normalize_url(url) == normalize_url(expected)
+}
+
 /// Reads a JSON file, tolerating `//` and `/* */` comments when `jsonc`.
-/// Ok(None) when the file is absent; Err(()) when present but unparseable.
-fn read_json(path: &Path, jsonc: bool) -> Result<Option<Value>, ()> {
+/// Ok(None) when the file is absent; Err(why) when present but
+/// unparseable, or unreadable for any reason but absence — a failure to
+/// read must not masquerade as "not configured".
+fn read_json(path: &Path, jsonc: bool) -> Result<Option<Value>, String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{name} is unreadable: {e}")),
     };
     if let Ok(v) = serde_json::from_str::<Value>(&text) {
         return Ok(Some(v));
@@ -129,7 +219,7 @@ fn read_json(path: &Path, jsonc: bool) -> Result<Option<Value>, ()> {
             return Ok(Some(v));
         }
     }
-    Err(())
+    Err(format!("{name} is not valid JSON"))
 }
 
 /// Strips `//` and `/* */` comments outside string literals, so JSONC (pi's
@@ -228,9 +318,7 @@ fn claude_status(home: &Path, target: &HarnessTarget) -> HarnessConfigState {
     let parsed = match read_json(&path, false) {
         Ok(Some(v)) => v,
         Ok(None) => return HarnessConfigState::NotConfigured,
-        Err(_) => {
-            return HarnessConfigState::Unreadable("settings.json is not valid JSON".into())
-        }
+        Err(why) => return HarnessConfigState::Unreadable(why),
     };
     let base_url = parsed
         .get("env")
@@ -240,7 +328,7 @@ fn claude_status(home: &Path, target: &HarnessTarget) -> HarnessConfigState {
     if base_url.is_empty() {
         return HarnessConfigState::NotConfigured;
     }
-    if base_url == target.base_url() {
+    if url_eq(base_url, &target.base_url()) {
         HarnessConfigState::Connected
     } else {
         HarnessConfigState::Elsewhere(base_url.to_string())
@@ -255,7 +343,10 @@ fn codex_status(home: &Path, target: &HarnessTarget) -> HarnessConfigState {
         return HarnessConfigState::NotConfigured;
     };
     let lines: Vec<String> = text.lines().map(String::from).collect();
-    let top_end = lines.iter().position(|l| l.starts_with('[')).unwrap_or(lines.len());
+    let top_end = lines
+        .iter()
+        .position(|l| l.starts_with('['))
+        .unwrap_or(lines.len());
 
     // Follow the pointer: the harness points where model_provider points,
     // whichever splash* table that names.
@@ -289,7 +380,7 @@ fn codex_status(home: &Path, target: &HarnessTarget) -> HarnessConfigState {
     let Some(base) = toml_value("base_url", &lines[start..end]) else {
         return HarnessConfigState::NotConfigured;
     };
-    if base == target.endpoint() {
+    if url_eq(&base, &target.endpoint()) {
         HarnessConfigState::Connected
     } else {
         HarnessConfigState::Elsewhere(base)
@@ -303,7 +394,7 @@ fn pi_status(home: &Path, target: &HarnessTarget) -> HarnessConfigState {
     let parsed = match read_json(&path, true) {
         Ok(Some(v)) => v,
         Ok(None) => return HarnessConfigState::NotConfigured,
-        Err(_) => return HarnessConfigState::Unreadable("models.json is not valid JSON".into()),
+        Err(why) => return HarnessConfigState::Unreadable(why),
     };
     let mut fallback: Option<String> = None;
     if let Some(providers) = parsed.get("providers").and_then(Value::as_object) {
@@ -314,7 +405,7 @@ fn pi_status(home: &Path, target: &HarnessTarget) -> HarnessConfigState {
             let Some(base) = value.get("baseUrl").and_then(Value::as_str) else {
                 continue;
             };
-            if base == target.endpoint() {
+            if url_eq(base, &target.endpoint()) {
                 return HarnessConfigState::Connected;
             }
             if fallback.is_none() {
@@ -322,7 +413,10 @@ fn pi_status(home: &Path, target: &HarnessTarget) -> HarnessConfigState {
             }
         }
     }
-    fallback.map_or(HarnessConfigState::NotConfigured, HarnessConfigState::Elsewhere)
+    fallback.map_or(
+        HarnessConfigState::NotConfigured,
+        HarnessConfigState::Elsewhere,
+    )
 }
 
 // MARK: - omp
@@ -359,7 +453,7 @@ fn omp_status(home: &Path, target: &HarnessTarget) -> HarnessConfigState {
                     }
                     if u.starts_with("    baseUrl:") {
                         if let Some(v) = yaml_value("baseUrl", 4, &lines, j) {
-                            if v == target.endpoint() {
+                            if url_eq(&v, &target.endpoint()) {
                                 return HarnessConfigState::Connected;
                             }
                             if fallback.is_none() {
@@ -374,7 +468,10 @@ fn omp_status(home: &Path, target: &HarnessTarget) -> HarnessConfigState {
         }
         i += 1;
     }
-    fallback.map_or(HarnessConfigState::NotConfigured, HarnessConfigState::Elsewhere)
+    fallback.map_or(
+        HarnessConfigState::NotConfigured,
+        HarnessConfigState::Elsewhere,
+    )
 }
 
 // MARK: - hermes
@@ -429,14 +526,17 @@ fn hermes_status(home: &Path, target: &HarnessTarget) -> HarnessConfigState {
         let Some(base) = yaml_value("base_url", 2, &lines, start) else {
             continue;
         };
-        if base == target.endpoint() {
+        if url_eq(&base, &target.endpoint()) {
             return HarnessConfigState::Connected;
         }
         if fallback.is_none() {
             fallback = Some(base);
         }
     }
-    fallback.map_or(HarnessConfigState::NotConfigured, HarnessConfigState::Elsewhere)
+    fallback.map_or(
+        HarnessConfigState::NotConfigured,
+        HarnessConfigState::Elsewhere,
+    )
 }
 
 // MARK: - opencode & kilo (one config shape, two files)
@@ -456,9 +556,7 @@ fn opencode_family_status(
     let parsed = match read_json(&path, true) {
         Ok(Some(v)) => v,
         Ok(None) => return HarnessConfigState::NotConfigured,
-        Err(_) => {
-            return HarnessConfigState::Unreadable(format!("{base}.json is not valid JSON"))
-        }
+        Err(why) => return HarnessConfigState::Unreadable(why),
     };
     let mut fallback: Option<String> = None;
     if let Some(providers) = parsed.get("provider").and_then(Value::as_object) {
@@ -473,7 +571,7 @@ fn opencode_family_status(
             else {
                 continue;
             };
-            if base_url == target.endpoint() {
+            if url_eq(base_url, &target.endpoint()) {
                 return HarnessConfigState::Connected;
             }
             if fallback.is_none() {
@@ -481,7 +579,10 @@ fn opencode_family_status(
             }
         }
     }
-    fallback.map_or(HarnessConfigState::NotConfigured, HarnessConfigState::Elsewhere)
+    fallback.map_or(
+        HarnessConfigState::NotConfigured,
+        HarnessConfigState::Elsewhere,
+    )
 }
 
 #[cfg(test)]
@@ -510,22 +611,39 @@ mod tests {
         let t = target();
 
         // Absent → not configured.
-        assert_eq!(claude_status(home.path(), &t), HarnessConfigState::NotConfigured);
+        assert_eq!(
+            claude_status(home.path(), &t),
+            HarnessConfigState::NotConfigured
+        );
 
         std::fs::create_dir_all(home.path().join(".claude")).unwrap();
         let settings = home.path().join(".claude/settings.json");
 
-        std::fs::write(&settings, r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8000"}}"#).unwrap();
-        assert_eq!(claude_status(home.path(), &t), HarnessConfigState::Connected);
+        std::fs::write(
+            &settings,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8000"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            claude_status(home.path(), &t),
+            HarnessConfigState::Connected
+        );
 
-        std::fs::write(&settings, r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8081"}}"#).unwrap();
+        std::fs::write(
+            &settings,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8081"}}"#,
+        )
+        .unwrap();
         assert_eq!(
             claude_status(home.path(), &t),
             HarnessConfigState::Elsewhere("http://127.0.0.1:8081".into())
         );
 
         std::fs::write(&settings, r#"{"env":{}}"#).unwrap();
-        assert_eq!(claude_status(home.path(), &t), HarnessConfigState::NotConfigured);
+        assert_eq!(
+            claude_status(home.path(), &t),
+            HarnessConfigState::NotConfigured
+        );
 
         std::fs::write(&settings, "not json").unwrap();
         assert!(matches!(
@@ -538,7 +656,10 @@ mod tests {
     fn test_codex_status() {
         let home = tempfile::tempdir().unwrap();
         let t = target();
-        assert_eq!(codex_status(home.path(), &t), HarnessConfigState::NotConfigured);
+        assert_eq!(
+            codex_status(home.path(), &t),
+            HarnessConfigState::NotConfigured
+        );
 
         std::fs::create_dir_all(home.path().join(".codex")).unwrap();
         let config = home.path().join(".codex/config.toml");
@@ -573,14 +694,20 @@ base_url = "http://127.0.0.1:8081/v1"
 
         // A different provider entirely.
         std::fs::write(&config, "model_provider = \"openai\"\n").unwrap();
-        assert_eq!(codex_status(home.path(), &t), HarnessConfigState::NotConfigured);
+        assert_eq!(
+            codex_status(home.path(), &t),
+            HarnessConfigState::NotConfigured
+        );
     }
 
     #[test]
     fn test_pi_status() {
         let home = tempfile::tempdir().unwrap();
         let t = target();
-        assert_eq!(pi_status(home.path(), &t), HarnessConfigState::NotConfigured);
+        assert_eq!(
+            pi_status(home.path(), &t),
+            HarnessConfigState::NotConfigured
+        );
 
         std::fs::create_dir_all(home.path().join(".pi/agent")).unwrap();
         let models = home.path().join(".pi/agent/models.json");
@@ -635,7 +762,10 @@ base_url = "http://127.0.0.1:8081/v1"
     fn test_hermes_status() {
         let home = tempfile::tempdir().unwrap();
         let t = target();
-        assert_eq!(hermes_status(home.path(), &t), HarnessConfigState::NotConfigured);
+        assert_eq!(
+            hermes_status(home.path(), &t),
+            HarnessConfigState::NotConfigured
+        );
 
         std::fs::create_dir_all(home.path().join(".hermes/profiles/splash")).unwrap();
         let config = home.path().join(".hermes/profiles/splash/config.yaml");
@@ -644,7 +774,10 @@ base_url = "http://127.0.0.1:8081/v1"
             "tools:\n  x: 1\nmodel:\n  provider: custom\n  base_url: http://127.0.0.1:8000/v1\n  model: y\nother: 2\n",
         )
         .unwrap();
-        assert_eq!(hermes_status(home.path(), &t), HarnessConfigState::Connected);
+        assert_eq!(
+            hermes_status(home.path(), &t),
+            HarnessConfigState::Connected
+        );
 
         std::fs::write(
             &config,
@@ -661,7 +794,10 @@ base_url = "http://127.0.0.1:8081/v1"
     fn test_omp_status() {
         let home = tempfile::tempdir().unwrap();
         let t = target();
-        assert_eq!(omp_status(home.path(), &t), HarnessConfigState::NotConfigured);
+        assert_eq!(
+            omp_status(home.path(), &t),
+            HarnessConfigState::NotConfigured
+        );
 
         std::fs::create_dir_all(home.path().join(".omp/agent")).unwrap();
         let models = home.path().join(".omp/agent/models.yml");
@@ -671,5 +807,63 @@ base_url = "http://127.0.0.1:8081/v1"
         )
         .unwrap();
         assert_eq!(omp_status(home.path(), &t), HarnessConfigState::Connected);
+    }
+
+    #[test]
+    fn test_normalize_url() {
+        let t = target();
+        let expected = t.base_url();
+        for variant in [
+            "http://127.0.0.1:8000",
+            "http://127.0.0.1:8000/",
+            "http://localhost:8000",
+            "http://LOCALHOST:8000",
+            "HTTP://127.0.0.1:8000",
+            "  http://127.0.0.1:8000  ",
+        ] {
+            assert!(url_eq(variant, &expected), "should match: {variant}");
+        }
+        for variant in [
+            "http://127.0.0.1:8081",
+            "http://127.0.0.1:8000/v1",
+            "http://example.com:8000",
+        ] {
+            assert!(!url_eq(variant, &expected), "should not match: {variant}");
+        }
+        // Endpoint comparisons keep their /v1 path.
+        assert!(url_eq("http://localhost:8000/v1/", &t.endpoint()));
+        assert!(!url_eq("http://localhost:8000", &t.endpoint()));
+    }
+
+    #[test]
+    fn test_status_ignores_url_spelling() {
+        let home = tempfile::tempdir().unwrap();
+        let t = target();
+        std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+        std::fs::write(
+            home.path().join(".claude/settings.json"),
+            r#"{"env":{"ANTHROPIC_BASE_URL":"http://localhost:8000/"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            claude_status(home.path(), &t),
+            HarnessConfigState::Connected
+        );
+    }
+
+    #[test]
+    fn test_read_json_error_kinds() {
+        let dir = tempfile::tempdir().unwrap();
+        // Absent → Ok(None): the harness is simply not configured.
+        assert!(read_json(&dir.path().join("absent.json"), false)
+            .unwrap()
+            .is_none());
+        // Present but unparseable → Err.
+        let bad = dir.path().join("bad.json");
+        std::fs::write(&bad, "not json").unwrap();
+        assert!(read_json(&bad, false).is_err());
+        // Present but not readable as a file (a directory here) → Err,
+        // not Ok(None): a real failure must not read as NotConfigured.
+        assert!(read_json(dir.path(), false).is_err());
     }
 }

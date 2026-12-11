@@ -51,7 +51,7 @@ pub fn save_to(config: &AppConfig, path: &std::path::Path) {
     };
     let tmp = path.with_extension("json.tmp");
     if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 

@@ -20,6 +20,10 @@ pub struct Snapshot {
     pub status: Option<StatusDoc>,
     pub models: Vec<ModelInfo>,
     pub fetch_error: Option<String>,
+    /// Seconds since the last successful /status fetch; None until the
+    /// first success. The TUI's staleness banner reads it; --json does
+    /// not serialize it.
+    pub stale_secs: Option<u64>,
     pub today_done: u64,
     pub today_output: u64,
     pub harness_states: Vec<(String, String, HarnessConfigState)>,
@@ -137,6 +141,9 @@ impl Snapshot {
         if let Some(cpu) = self.usage.cpu {
             system.insert("cpu".into(), json!(cpu));
         }
+        if let Some(gpu) = self.usage.gpu {
+            system.insert("gpu".into(), json!(gpu));
+        }
         if let Some(used) = self.usage.memory_used {
             system.insert("memory_used_bytes".into(), json!(used));
             if let Some(total) = self.usage.memory_total {
@@ -214,7 +221,22 @@ mod tests {
         let v = snap.to_json("0.1.5");
         assert_eq!(v["server"]["port"], 8000);
         assert_eq!(v["system"]["cpu"], 0.5);
+        assert!(v["system"].get("gpu").is_none());
         assert_eq!(v["system"]["memory_used_bytes"], 1024);
         assert_eq!(v["system"]["memory"], 0.5);
+    }
+
+    /// The GPU cell the TUI renders rides along in --json when there is one.
+    #[test]
+    fn test_snapshot_json_gpu() {
+        let snap = Snapshot {
+            usage: Usage {
+                gpu: Some(0.25),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let v = snap.to_json("0.1.5");
+        assert_eq!(v["system"]["gpu"], 0.25);
     }
 }

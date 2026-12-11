@@ -19,12 +19,23 @@ pub fn capture(program: &str, args: &[&str], timeout: Duration) -> Option<String
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    let mut child = Command::new(program)
+    let file = match std::fs::File::create(&path) {
+        Ok(f) => f,
+        Err(_) => return None,
+    };
+    let mut child = match Command::new(program)
         .args(args)
-        .stdout(Stdio::from(std::fs::File::create(&path).ok()?))
+        .stdout(Stdio::from(file))
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+    {
+        Ok(child) => child,
+        Err(_) => {
+            // The temp file outlives a failed spawn; do not leak it.
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+    };
 
     let deadline = Instant::now() + timeout;
     let status = loop {

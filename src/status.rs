@@ -29,7 +29,6 @@ fn as_i64_lenient(v: &Value) -> Option<i64> {
     v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))
 }
 
-
 // The accessor macros below generate the field diggers; macro_rules must
 // live at module scope, and are invoked inside the impl.
 macro_rules! num_accessors {
@@ -103,7 +102,6 @@ impl StatusDoc {
 
     // The accessors below are the fields the TUI shows; each is a dig plus
     // a type coercion, missing or mistyped reading as None.
-
 
     // MARK: - Identity & state
 
@@ -204,7 +202,11 @@ impl StatusDoc {
                 let id = as_i64_lenient(r.get("id")?)?;
                 Some(ActiveRequest {
                     id,
-                    phase: r.get("phase").and_then(Value::as_str).unwrap_or("?").to_string(),
+                    phase: r
+                        .get("phase")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?")
+                        .to_string(),
                     priority: r
                         .get("priority")
                         .and_then(Value::as_str)
@@ -223,7 +225,11 @@ impl StatusDoc {
                         .get("max_new_tokens")
                         .and_then(as_i64_lenient)
                         .unwrap_or(0),
-                    kv_mode: r.get("kv_mode").and_then(Value::as_str).unwrap_or("?").to_string(),
+                    kv_mode: r
+                        .get("kv_mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?")
+                        .to_string(),
                     age_ms: r.get("age_ms").and_then(Value::as_f64).unwrap_or(0.0),
                 })
             })
@@ -429,9 +435,11 @@ mod tests {
 
     #[test]
     fn test_writes_gated_string() {
-        let yes = StatusDoc::parse(br#"{"instance":{"pid":1},"disk":{"writes_gated":"yes"}}"#).unwrap();
+        let yes =
+            StatusDoc::parse(br#"{"instance":{"pid":1},"disk":{"writes_gated":"yes"}}"#).unwrap();
         assert!(yes.disk_writes_gated());
-        let no = StatusDoc::parse(br#"{"instance":{"pid":1},"disk":{"writes_gated":"no"}}"#).unwrap();
+        let no =
+            StatusDoc::parse(br#"{"instance":{"pid":1},"disk":{"writes_gated":"no"}}"#).unwrap();
         assert!(!no.disk_writes_gated());
     }
 
