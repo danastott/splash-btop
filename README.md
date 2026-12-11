@@ -5,6 +5,8 @@ Like [abtop](https://github.com/graykode/abtop), but for the
 for the local Splash inference server — the same counters Splash Menu
 Bar shows, in a terminal.
 
+Inspired by [Splash Menu Bar](https://github.com/danastott/splashmenubar).
+
 It finds the running splash server the same way
 [Splash Menu Bar](https://github.com/danastott/splashmenubar) does
 (serve records, process scan, port list), reads its `GET /status`,
