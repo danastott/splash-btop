@@ -553,12 +553,23 @@ fn render_server(frame: &mut Frame, data: &UiData, area: Rect) {
         }
     }
     let scheduler = scheduler_lines(data, doc, col_width);
-    let memory = memory_lines(data, doc, col_width);
 
     let mut chosen: Vec<&Vec<Vec<Span>>> = vec![&throughput];
     if columns == 3 {
         chosen.push(&scheduler);
     }
+    // A row wider than col_width eats the inter-column padding and
+    // smashes into the next column: keep the width at least the widest
+    // row of the non-last columns plus a two-space gap.
+    let widest = chosen
+        .iter()
+        .flat_map(|c| c.iter())
+        .map(|s| s.iter().map(|sp| sp.width()).sum::<usize>())
+        .max()
+        .unwrap_or(0);
+    let col_width = col_width.max(widest + 2);
+
+    let memory = memory_lines(data, doc, col_width);
     chosen.push(&memory);
 
     let rows = chosen.iter().map(|c| c.len()).max().unwrap_or(0);
@@ -1502,37 +1513,6 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
         }
     }
 
-    // The average line: a dashed rule at the window mean with its value
-    // at the left edge.
-    let count = values.iter().filter(|v| v.is_some()).count();
-    if count > 0 {
-        let avg = values.iter().filter_map(|v| *v).sum::<f64>() / count as f64;
-        let rel = if span > 0.0 { (avg - lo) / span } else { 0.5 };
-        let row = (rel * bar_h as f64).round() as usize;
-        let row = row.min(bar_h.saturating_sub(1));
-        let y = area.y + area.height - 1 - row as u16;
-        // Bright label color, bold: the rule crosses bar cells, and a
-        // muted dash there reads as a black notch eating the bar.
-        let dash_style = data.style(p.label, true);
-        for x in (0..cols).step_by(2) {
-            let mut cell = ratatui::buffer::Cell::new("─");
-            cell.set_style(dash_style);
-            buf[(area.x + x as u16, y)] = cell;
-        }
-        let label = match series.kind {
-            SeriesKind::Speed => format!("avg {:.1}", avg),
-            SeriesKind::Time => format!("avg {:.1} ms", avg),
-            SeriesKind::Count => format!("avg {:.0}", avg),
-            _ => format!("avg {}", formatters::percent(Some(avg))),
-        };
-        let lx = 0;
-        buf.set_string(
-            area.x + lx as u16,
-            y,
-            &label,
-            data.style(p.muted, true),
-        );
-    }
 }
 
 fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
@@ -1863,52 +1843,59 @@ mod tests {
         );
     }
 
-    /// The history chart draws the window average as a dashed rule with
-    /// its value at the left edge.
+    /// The server columns never smash: a long throughput row widens the
+    /// grid so the next column keeps its two-space gap.
     #[test]
-    fn test_history_draws_average_line() {
-        let mut term =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 5)).unwrap();
-        let snap = Snapshot::default();
+    fn test_server_columns_keep_gap() {
+        let doc = StatusDoc::parse(
+            br#"{"metrics":{"ttft_ms":{"p50":1000.0,"p95":258000.0},
+                 "itl_ms":{"p50":8.9,"p95":25.0}},
+                 "memory_governor":{"charged_bytes":30254171136,"limit_bytes":54549532836},
+                 "memory_actual":{"allocated_bytes":29240165376},
+                 "kv":{"pages_allocated":22},
+                 "state":{"entries":58}}"#,
+        )
+        .unwrap();
+        let mut snap = Snapshot::default();
+        snap.status = Some(doc);
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
-            color: true,
+            color: false,
             interval: 1.0,
             help: false,
             attempts: &[],
-            history: vec![SeriesView {
-                label: "DECODE",
-                kind: SeriesKind::Speed,
-                values: vec![Some(10.0), Some(20.0), Some(30.0)],
-            }],
+            history: vec![],
             history_tab: 0,
             focus: 0,
         };
-        term.draw(|frame| render_history(frame, &data, frame.area()))
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(75, 8)).unwrap();
+        term.draw(|frame| render_server(frame, &data, frame.area()))
             .unwrap();
         let buffer = term.backend().buffer().clone();
-        // Three samples, lo 10 hi 30: the mean 20 lands mid-height.
-        let row: String = (0..40).map(|x| buffer[(x, 2)].symbol()).collect();
-        assert!(row.contains('─'), "average rule missing: {row:?}");
-        assert!(row.contains("avg 20.0"), "average value missing: {row:?}");
+        let row = |y: u16| -> String {
+            (0..75).map(|x| buffer[(x, y)].symbol()).collect()
+        };
+        let col = |line: &str, word: &str| {
+            line.find(word).map(|b| line[..b].chars().count())
+        };
+        // The 75-wide pane holds two columns; the itl row's value is
+        // wider than the naive half-width grid, so the memory key on
+        // that row must not land flush against it.
+        let itl_y = (0..8u16).find(|y| row(*y).contains("itl")).expect("itl row");
+        let charged_y = (0..8u16)
+            .find(|y| row(*y).contains("charged"))
+            .expect("charged row");
+        let line = row(itl_y);
+        let kv = col(&line, "kv").expect("kv key on the itl row");
         assert_eq!(
-            buffer[(0, 2)].symbol(),
-            "a",
-            "the average value hugs the left edge"
+            Some(kv),
+            col(&row(charged_y), "charged"),
+            "memory keys share one column start"
         );
-        // The rule must read bright where it crosses bars: a muted dash
-        // over a green bar renders as a black notch eating the bar.
-        let dash = (0..40)
-            .find_map(|x| {
-                let c = &buffer[(x, 2)];
-                (c.symbol() == "─").then(|| c.clone())
-            })
-            .expect("a dash cell");
-        assert_eq!(
-            dash.fg,
-            THEMES[0].label,
-            "the rule reads bright over bars"
-        );
+        let gap = kv - line[..kv].trim_end().chars().count();
+        assert!(gap >= 2, "the columns need a gap, got {gap}: {line:?}");
     }
+
 }
