@@ -219,8 +219,13 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         let mid = (area.height as usize).saturating_sub(3);
         let requests_h2 = requests_h.min(mid);
         let right_used = requests_h2 + server_x_h;
-        let leftover = mid.saturating_sub(left_used.max(right_used));
-        let bottom_h = system_h + history_h + leftover;
+        // EVENTS and HARNESS CONFIG ride the bottom band in both layouts,
+        // so shrinking the window reflows panels instead of conjuring them.
+        let leftover = mid
+            .saturating_sub(left_used.max(right_used))
+            .saturating_sub(events_h)
+            .saturating_sub(harness_h);
+        let bottom_h = system_h + history_h + leftover + events_h + harness_h;
         let cols = Rect {
             y: area.y + 2,
             height: (area.height as usize).saturating_sub(3 + bottom_h) as u16,
@@ -251,6 +256,8 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         let bottom_rects = Layout::vertical([
             Constraint::Length(system_h as u16),
             Constraint::Min(0),
+            Constraint::Length(events_h as u16),
+            Constraint::Length(harness_h as u16),
         ])
         .split(bottom_area);
         render_header(frame, data, Rect { height: 2, ..area });
@@ -260,6 +267,8 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         render_server_extra(frame, data, right_rects[1]);
         render_system(frame, data, bottom_rects[0]);
         render_history(frame, data, bottom_rects[1]);
+        render_events(frame, data, bottom_rects[2]);
+        render_harness(frame, data, bottom_rects[3]);
         render_footer(
             frame,
             data,
@@ -1915,6 +1924,40 @@ mod tests {
         );
         let gap = kv - line[..kv].trim_end().chars().count();
         assert!(gap >= 2, "the columns need a gap, got {gap}: {line:?}");
+    }
+
+    /// The wide dashboard shows the same sections as the stacked one:
+    /// EVENTS lives in the right column's slack at ≥140 cols too.
+    #[test]
+    fn test_wide_layout_shows_events() {
+        let mut snap = Snapshot::default();
+        snap.log_events.push(crate::logtail::LogEvent {
+            kind: "thermal".into(),
+            text: "fair".into(),
+            clock: None,
+        });
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: vec![SeriesView {
+                label: "DECODE",
+                kind: SeriesKind::Speed,
+                values: vec![],
+            }],
+            history_tab: 0,
+            focus: 0,
+        };
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 24)).unwrap();
+        term.draw(|frame| render_main(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let content: String = buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(content.contains("EVENTS"), "events missing: {content:?}");
     }
 
     /// The CACHE section is a key/value column like the other panels:
