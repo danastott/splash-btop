@@ -201,7 +201,12 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
     let history_h = 4;
     // The cache line is its own section now, after the live graph and
     // the history chart.
-    let cache_h = if data.snap.status.is_some() { 2 } else { 0 };
+    let cache_h = data
+        .snap
+        .status
+        .as_ref()
+        .map(|doc| cache_rows(data, doc).len())
+        .unwrap_or(0);
     // The SERVER section: the server's own counters the TUI did not show
     // before (ANE, SSD reads, loop health, weights) plus TODAY.
     let server_x_h = if data.snap.status.is_some() { 6 } else { 0 };
@@ -604,7 +609,9 @@ fn render_cache(frame: &mut Frame, data: &UiData, area: Rect) {
     let Some(doc) = &data.snap.status else {
         return;
     };
-    if let Some(lines) = cache_lines(data, doc) {
+    let rows = cache_rows(data, doc);
+    if rows.len() > 1 {
+        let lines: Vec<Line> = rows.into_iter().map(Line::from).collect();
         frame.render_widget(Paragraph::new(lines), area);
     }
 }
@@ -882,43 +889,46 @@ fn memory_lines<'a>(data: &UiData, doc: &StatusDoc, width: usize) -> Vec<Vec<Spa
     out
 }
 
-/// The CACHE section over two rows: hit rates and reuse under the title,
-/// disk and volume on the second, so a narrow pane keeps every figure
-/// instead of running past its column.
-fn cache_lines<'a>(data: &UiData, doc: &StatusDoc) -> Option<Vec<Line<'a>>> {
+/// The CACHE section as a key/value column like THROUGHPUT, METAL MEMORY
+/// and SERVER: one metric per row, so no width ever clobbers it.
+fn cache_rows<'a>(data: &UiData, doc: &StatusDoc) -> Vec<Vec<Span<'a>>> {
     let p = data.theme;
-    if doc.cache_block_hit_rate().is_none() && doc.disk_used_bytes().is_none() {
-        return None;
-    }
-    let mut spans = vec![Span::styled("CACHE   ", data.style(p.label, true))];
+    let mut out = vec![vec![Span::styled("CACHE", data.style(p.label, true))]];
     if let Some(block) = doc.cache_block_hit_rate() {
-        spans.push(Span::styled(
-            format!("prefix {}", formatters::pct(Some(block * 100.0), 1)),
+        out.push(kv_spans(
+            data,
+            "prefix",
+            &formatters::pct(Some(block * 100.0), 1),
             data.style(p.ok, false),
         ));
     }
     if let Some(token) = doc.cache_token_hit_rate() {
-        spans.push(Span::styled(
-            format!(" · tokens {}", formatters::pct(Some(token * 100.0), 1)),
+        out.push(kv_spans(
+            data,
+            "tokens",
+            &formatters::pct(Some(token * 100.0), 1),
             data.style(p.muted, false),
         ));
     }
     if let (Some(reused), Some(prompt)) = (doc.cache_reused_tokens(), doc.cache_prompt_tokens()) {
-        spans.push(Span::styled(
-            format!(
-                " · reused {}/{}",
+        out.push(kv_spans(
+            data,
+            "reused",
+            &format!(
+                "{}/{}",
                 formatters::tokens(Some(reused)),
                 formatters::tokens(Some(prompt))
             ),
             data.style(p.muted, false),
         ));
     }
-    let mut second = vec![Span::raw(" ".repeat(8))];
     if let (Some(used), Some(limit)) = (doc.disk_used_bytes(), doc.disk_limit_bytes()) {
         if limit > 0.0 {
-            second.push(Span::styled(
-                format!(
-                    " · disk {}/{}",
+            let mut row = kv_spans(
+                data,
+                "disk",
+                &format!(
+                    "{}/{}",
                     formatters::bytes(Some(used)),
                     formatters::bytes(Some(limit))
                 ),
@@ -930,22 +940,25 @@ fn cache_lines<'a>(data: &UiData, doc: &StatusDoc) -> Option<Vec<Line<'a>>> {
                     },
                     false,
                 ),
-            ));
+            );
             if doc.disk_writes_gated() {
-                second.push(Span::styled(
+                row.push(Span::styled(
                     " (writes gated)",
                     data.style(p.crit, true),
                 ));
             }
+            out.push(row);
         }
     }
     if let Some(free) = doc.disk_volume_available_bytes() {
-        second.push(Span::styled(
-            format!(" · vol {} free", formatters::bytes(Some(free))),
+        out.push(kv_spans(
+            data,
+            "vol",
+            &format!("{} free", formatters::bytes(Some(free))),
             data.style(p.muted, false),
         ));
     }
-    Some(vec![Line::from(spans), Line::from(second)])
+    out
 }
 
 // MARK: - Server
@@ -1904,10 +1917,10 @@ mod tests {
         assert!(gap >= 2, "the columns need a gap, got {gap}: {line:?}");
     }
 
-    /// The CACHE section keeps every figure in a narrow pane: hit rates
-    /// and reuse on the first row, disk and volume on the second.
+    /// The CACHE section is a key/value column like the other panels:
+    /// one metric per row, every figure present even in a narrow pane.
     #[test]
-    fn test_cache_lines_fit_narrow_pane() {
+    fn test_cache_rows_form_a_kv_column() {
         let doc = StatusDoc::parse(
             br#"{"cache":{"hit_rate":0.977,"token_hit_rate":0.991,
                  "reused_tokens":9000000,"prompt_tokens":9080000},
@@ -1929,22 +1942,24 @@ mod tests {
             focus: 0,
         };
         let mut term =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(58, 2)).unwrap();
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 6)).unwrap();
         term.draw(|frame| render_cache(frame, &data, frame.area()))
             .unwrap();
         let buffer = term.backend().buffer().clone();
         let row = |y: u16| -> String {
-            (0..58).map(|x| buffer[(x, y)].symbol()).collect()
+            (0..30).map(|x| buffer[(x, y)].symbol()).collect()
         };
+        assert_eq!(row(0).trim_end(), "CACHE");
+        assert!(row(3).contains("9.00M/9.08M"), "reused row: {:?}", row(3));
         assert!(
-            row(0).contains("reused 9.00M/9.08M"),
-            "first row clipped: {:?}",
-            row(0)
+            row(4).contains("3.2 GiB/32.0 GiB"),
+            "disk row clipped: {:?}",
+            row(4)
         );
         assert!(
-            row(1).contains("vol 980.5 GiB free"),
-            "second row clipped: {:?}",
-            row(1)
+            row(5).contains("980.5 GiB free"),
+            "vol row clipped: {:?}",
+            row(5)
         );
     }
 
