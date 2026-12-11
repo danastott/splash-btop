@@ -201,7 +201,7 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
     let history_h = 4;
     // The cache line is its own section now, after the live graph and
     // the history chart.
-    let cache_h = if data.snap.status.is_some() { 1 } else { 0 };
+    let cache_h = if data.snap.status.is_some() { 2 } else { 0 };
     // The SERVER section: the server's own counters the TUI did not show
     // before (ANE, SSD reads, loop health, weights) plus TODAY.
     let server_x_h = if data.snap.status.is_some() { 6 } else { 0 };
@@ -604,8 +604,8 @@ fn render_cache(frame: &mut Frame, data: &UiData, area: Rect) {
     let Some(doc) = &data.snap.status else {
         return;
     };
-    if let Some(line) = cache_line(data, doc, area.width as usize) {
-        frame.render_widget(Paragraph::new(line), area);
+    if let Some(lines) = cache_lines(data, doc) {
+        frame.render_widget(Paragraph::new(lines), area);
     }
 }
 
@@ -882,7 +882,10 @@ fn memory_lines<'a>(data: &UiData, doc: &StatusDoc, width: usize) -> Vec<Vec<Spa
     out
 }
 
-fn cache_line<'a>(data: &UiData, doc: &StatusDoc, width: usize) -> Option<Line<'a>> {
+/// The CACHE section over two rows: hit rates and reuse under the title,
+/// disk and volume on the second, so a narrow pane keeps every figure
+/// instead of running past its column.
+fn cache_lines<'a>(data: &UiData, doc: &StatusDoc) -> Option<Vec<Line<'a>>> {
     let p = data.theme;
     if doc.cache_block_hit_rate().is_none() && doc.disk_used_bytes().is_none() {
         return None;
@@ -910,9 +913,10 @@ fn cache_line<'a>(data: &UiData, doc: &StatusDoc, width: usize) -> Option<Line<'
             data.style(p.muted, false),
         ));
     }
+    let mut second = vec![Span::raw(" ".repeat(8))];
     if let (Some(used), Some(limit)) = (doc.disk_used_bytes(), doc.disk_limit_bytes()) {
         if limit > 0.0 {
-            spans.push(Span::styled(
+            second.push(Span::styled(
                 format!(
                     " · disk {}/{}",
                     formatters::bytes(Some(used)),
@@ -928,18 +932,20 @@ fn cache_line<'a>(data: &UiData, doc: &StatusDoc, width: usize) -> Option<Line<'
                 ),
             ));
             if doc.disk_writes_gated() {
-                spans.push(Span::styled(" (writes gated)", data.style(p.crit, true)));
+                second.push(Span::styled(
+                    " (writes gated)",
+                    data.style(p.crit, true),
+                ));
             }
         }
     }
     if let Some(free) = doc.disk_volume_available_bytes() {
-        spans.push(Span::styled(
+        second.push(Span::styled(
             format!(" · vol {} free", formatters::bytes(Some(free))),
             data.style(p.muted, false),
         ));
     }
-    let _ = width;
-    Some(Line::from(spans))
+    Some(vec![Line::from(spans), Line::from(second)])
 }
 
 // MARK: - Server
@@ -1896,6 +1902,50 @@ mod tests {
         );
         let gap = kv - line[..kv].trim_end().chars().count();
         assert!(gap >= 2, "the columns need a gap, got {gap}: {line:?}");
+    }
+
+    /// The CACHE section keeps every figure in a narrow pane: hit rates
+    /// and reuse on the first row, disk and volume on the second.
+    #[test]
+    fn test_cache_lines_fit_narrow_pane() {
+        let doc = StatusDoc::parse(
+            br#"{"cache":{"hit_rate":0.977,"token_hit_rate":0.991,
+                 "reused_tokens":9000000,"prompt_tokens":9080000},
+                 "disk":{"used_bytes":3435973836,"limit_bytes":34359738360,
+                 "volume_available_bytes":1052768477000}}"#,
+        )
+        .unwrap();
+        let mut snap = Snapshot::default();
+        snap.status = Some(doc);
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: vec![],
+            history_tab: 0,
+            focus: 0,
+        };
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(58, 2)).unwrap();
+        term.draw(|frame| render_cache(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let row = |y: u16| -> String {
+            (0..58).map(|x| buffer[(x, y)].symbol()).collect()
+        };
+        assert!(
+            row(0).contains("reused 9.00M/9.08M"),
+            "first row clipped: {:?}",
+            row(0)
+        );
+        assert!(
+            row(1).contains("vol 980.5 GiB free"),
+            "second row clipped: {:?}",
+            row(1)
+        );
     }
 
 }
