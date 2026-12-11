@@ -1126,7 +1126,7 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
             }
             _ => String::new(),
         };
-        let gen = format!("{progress}{priority}{eta}");
+        let gen = format!("{progress}{priority}");
         lines.push(Line::from(vec![
             Span::styled(
                 format!("#{}      ", r.id),
@@ -1138,6 +1138,9 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
             ),
             Span::raw(format!("in {}", formatters::tokens(Some(r.prompt_tokens as f64)))),
             Span::styled(gen, data.style(p.muted, false)),
+            // The prefill ETA stands out in the theme's accent: it is the
+            // one number worth watching while a request loads.
+            Span::styled(eta, data.style(p.accent, true)),
             Span::styled(
                 format!(" · age {}", formatters::ms(Some(r.age_ms))),
                 data.style(p.muted, false),
