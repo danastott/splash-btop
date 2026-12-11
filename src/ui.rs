@@ -1503,7 +1503,9 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
         let row = (rel * bar_h as f64).round() as usize;
         let row = row.min(bar_h.saturating_sub(1));
         let y = area.y + area.height - 1 - row as u16;
-        let dash_style = data.style(p.muted, false);
+        // Bright label color, bold: the rule crosses bar cells, and a
+        // muted dash there reads as a black notch eating the bar.
+        let dash_style = data.style(p.label, true);
         for x in (0..cols).step_by(2) {
             let mut cell = ratatui::buffer::Cell::new("─");
             cell.set_style(dash_style);
@@ -1867,5 +1869,18 @@ mod tests {
         let row: String = (0..40).map(|x| buffer[(x, 2)].symbol()).collect();
         assert!(row.contains('─'), "average rule missing: {row:?}");
         assert!(row.contains("avg 20.0"), "average value missing: {row:?}");
+        // The rule must read bright where it crosses bars: a muted dash
+        // over a green bar renders as a black notch eating the bar.
+        let dash = (0..40)
+            .find_map(|x| {
+                let c = buffer[(x, 2)];
+                (c.symbol() == "─").then(|| c.clone())
+            })
+            .expect("a dash cell");
+        assert_eq!(
+            dash.fg,
+            Some(THEMES[0].label),
+            "the rule reads bright over bars"
+        );
     }
 }
