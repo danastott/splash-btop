@@ -87,12 +87,12 @@ splash-btop --no-color
 - **Harness config** — where each harness's persistent configuration
   points: ● this server, ○ elsewhere, – not configured, ! unreadable.
 - **System** — the current values in a 2-row × 3-col table: DECODE and
-  PREFILL tok/s (live batch speed while the phase runs), CPU, GPU,
-  RAM and cache hit rate, each with a short gauge; the speed gauges
-  scale against the recent window peak.
+  PREFILL tok/s (live batch speed while the phase runs), GPU and CPU,
+  RAM and cache hit rate, each column pairing two metrics, each with a
+  short gauge; the speed gauges scale against the recent window peak.
 - **History** — the selected metric as a real-time bar chart over the
   last two minutes, newest sample on the right; `Tab` / `Shift-Tab`
-  tabs through DECODE, PREFILL, CPU, GPU, RAM and CACHE. GPU
+  tabs through DECODE, PREFILL, GPU, CPU, RAM and CACHE. GPU
   utilization is the driver's PerformanceStatistics — the figure
   Activity Monitor's GPU history uses — read without privileges.
 
