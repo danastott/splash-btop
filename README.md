@@ -1,5 +1,8 @@
 # splash-btop
 
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](https://github.com/incoai/splash)
+
 Like [abtop](https://github.com/graykode/abtop), but for the
 [Splash](https://github.com/incoai/splash) harness: a terminal monitor
 for the local Splash inference server — the same counters Splash Menu
