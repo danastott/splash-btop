@@ -1,6 +1,6 @@
 [package]
 name = "splash-btop"
-version = "0.5.7"
+version = "0.5.8"
 edition = "2021"
 rust-version = "1.88"
 description = "htop-style monitor for the Splash harness: local inference server + connected coding-agent sessions"
