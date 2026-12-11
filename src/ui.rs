@@ -1495,7 +1495,7 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
     }
 
     // The average line: a dashed rule at the window mean with its value
-    // at the right edge, like splashmenubar's graph.
+    // at the left edge.
     let count = values.iter().filter(|v| v.is_some()).count();
     if count > 0 {
         let avg = values.iter().filter_map(|v| *v).sum::<f64>() / count as f64;
@@ -1517,7 +1517,7 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
             SeriesKind::Count => format!("avg {:.0}", avg),
             _ => format!("avg {}", formatters::percent(Some(avg))),
         };
-        let lx = cols.saturating_sub(label.chars().count() + 1);
+        let lx = 0;
         buf.set_string(
             area.x + lx as u16,
             y,
@@ -1841,7 +1841,7 @@ mod tests {
     }
 
     /// The history chart draws the window average as a dashed rule with
-    /// its value at the right edge.
+    /// its value at the left edge.
     #[test]
     fn test_history_draws_average_line() {
         let mut term =
@@ -1869,6 +1869,11 @@ mod tests {
         let row: String = (0..40).map(|x| buffer[(x, 2)].symbol()).collect();
         assert!(row.contains('─'), "average rule missing: {row:?}");
         assert!(row.contains("avg 20.0"), "average value missing: {row:?}");
+        assert_eq!(
+            buffer[(0, 2)].symbol(),
+            "a",
+            "the average value hugs the left edge"
+        );
         // The rule must read bright where it crosses bars: a muted dash
         // over a green bar renders as a black notch eating the bar.
         let dash = (0..40)
