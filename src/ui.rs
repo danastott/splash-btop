@@ -1306,6 +1306,9 @@ fn render_system(frame: &mut Frame, data: &UiData, area: Rect) {
             .map(|s| s.values.iter().filter_map(|v| *v).fold(0.0f64, f64::max))
             .unwrap_or(0.0)
     };
+    // Columns pair by kind: throughput over throughput, memory over
+    // memory, hardware over hardware.
+    const CELLS: [&str; 6] = ["DECODE", "RAM", "GPU", "PREFILL", "CACHE", "CPU"];
     let mut lines: Vec<Line> = Vec::new();
     for row in 0..2.min(area.height as usize) {
         let mut spans: Vec<Span> = Vec::new();
@@ -1313,7 +1316,11 @@ fn render_system(frame: &mut Frame, data: &UiData, area: Rect) {
             if col > 0 {
                 spans.push(Span::raw("  "));
             }
-            let Some(s) = data.history.get(row * 3 + col) else {
+            let Some(s) = data
+                .history
+                .iter()
+                .find(|s| s.label == CELLS[row * 3 + col])
+            else {
                 continue;
             };
             let cur = s.values.last().copied().flatten();
@@ -1787,6 +1794,21 @@ mod tests {
         }
         assert!(content.contains("264/s"), "decode value missing: {content:?}");
         assert!(content.contains("99%"), "cache value missing: {content:?}");
+        // Columns stack by kind: DECODE over PREFILL, RAM over CACHE,
+        // GPU over CPU, each pair starting at the same column.
+        let row = |y: u16| -> String {
+            (0..90).map(|x| buffer[(x, y)].symbol()).collect()
+        };
+        let (r0, r1) = (row(0), row(1));
+        let at =
+            |line: &str, word: &str| line.find(word).unwrap_or_else(|| panic!("{word} missing: {line:?}"));
+        assert_eq!(at(&r0, "DECODE"), at(&r1, "PREFILL"));
+        assert_eq!(at(&r0, "RAM"), at(&r1, "CACHE"));
+        assert_eq!(at(&r0, "GPU"), at(&r1, "CPU"));
+        assert!(at(&r0, "DECODE") < at(&r0, "RAM") && at(&r0, "RAM") < at(&r0, "GPU"));
+        assert!(
+            at(&r1, "PREFILL") < at(&r1, "CACHE") && at(&r1, "CACHE") < at(&r1, "CPU")
+        );
     }
 
     /// The server's column grid holds even when a throughput value runs
