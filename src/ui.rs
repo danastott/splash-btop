@@ -128,6 +128,27 @@ impl UiData<'_> {
             self.theme.crit
         }
     }
+
+    /// The color for one history sample, shared by the big chart and the
+    /// stacked live gauges.
+    fn series_color(&self, kind: SeriesKind, value: f64, rel: f64) -> Color {
+        match kind {
+            SeriesKind::Speed => speed_color(self.theme, value),
+            SeriesKind::Hit => {
+                if value >= 0.9 {
+                    self.theme.ok
+                } else if value >= 0.5 {
+                    ORANGE
+                } else {
+                    self.theme.crit
+                }
+            }
+            // Latency and queue depth: higher is worse, so color by
+            // position in the window, not by an absolute band.
+            SeriesKind::Time | SeriesKind::Count => self.level_color(rel),
+            SeriesKind::Load => self.level_color(value),
+        }
+    }
 }
 
 /// Renders one frame.
@@ -172,6 +193,15 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         );
         return;
     }
+    // The dashboard: live gauges stacked upper left, the big history chart
+    // to their right, and the text metrics in a grid across the bottom.
+    // Below this width/height the single-column fallback keeps things
+    // readable instead of squeezing the grid.
+    if area.width >= 104 && area.height >= 26 {
+        render_dashboard(frame, data, area);
+        return;
+    }
+
     // Section heights. Widgets clip to their area anyway; these only drive
     // the keep/drop decision.
     let server_h = if data.snap.status.is_some() {
@@ -203,67 +233,6 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
     // The SERVER section: the server's own counters the TUI did not show
     // before (ANE, SSD reads, loop health, weights) plus TODAY.
     let server_x_h = if data.snap.status.is_some() { 6 } else { 0 };
-
-    // Two-column dashboard at wide widths: server metrics left,
-    // sessions+requests right, system+history across the bottom with
-    // the history chart absorbing the leftover height.
-    if area.width >= 140 {
-        let left_used = server_h + cache_h;
-        let mid = (area.height as usize).saturating_sub(3);
-        let requests_h2 = requests_h.min(mid);
-        let right_used = requests_h2 + server_x_h;
-        let leftover = mid.saturating_sub(left_used.max(right_used));
-        let bottom_h = system_h + history_h + leftover;
-        let cols = Rect {
-            y: area.y + 2,
-            height: (area.height as usize).saturating_sub(3 + bottom_h) as u16,
-            ..area
-        };
-        let col_rects = Layout::horizontal([
-            Constraint::Length((area.width / 2) as u16),
-            Constraint::Min(0),
-        ])
-        .split(cols);
-        let left_rects = Layout::vertical([
-            Constraint::Length(server_h as u16),
-            Constraint::Length(cache_h as u16),
-            Constraint::Min(0),
-        ])
-        .split(col_rects[0]);
-        let right_rects = Layout::vertical([
-            Constraint::Length(requests_h2 as u16),
-            Constraint::Length(server_x_h as u16),
-            Constraint::Min(0),
-        ])
-        .split(col_rects[1]);
-        let bottom_area = Rect {
-            y: area.y + area.height - 1 - bottom_h as u16,
-            height: bottom_h as u16,
-            ..area
-        };
-        let bottom_rects = Layout::vertical([
-            Constraint::Length(system_h as u16),
-            Constraint::Min(0),
-        ])
-        .split(bottom_area);
-        render_header(frame, data, Rect { height: 2, ..area });
-        render_server(frame, data, left_rects[0]);
-        render_cache(frame, data, left_rects[1]);
-        render_requests(frame, data, right_rects[0]);
-        render_server_extra(frame, data, right_rects[1]);
-        render_system(frame, data, bottom_rects[0]);
-        render_history(frame, data, bottom_rects[1]);
-        render_footer(
-            frame,
-            data,
-            Rect {
-                y: area.y + area.height - 1,
-                height: 1,
-                ..area
-            },
-        );
-        return;
-    }
 
     struct Section {
         sticky: i64,
@@ -331,6 +300,248 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         }
     }
     render_footer(frame, data, layout[layout.len() - 1]);
+}
+
+// MARK: - Dashboard layout
+
+/// The six live gauges stacked in the dashboard's upper-left corner.
+const LIVE_SERIES: [&str; 6] = ["DECODE", "PREFILL", "GPU", "CPU", "RAM", "CACHE"];
+
+/// The dashboard at normal terminal sizes: live gauges stacked upper
+/// left, the selected history chart filling the upper right, and the
+/// textual metrics in a grid across the bottom.
+fn render_dashboard(frame: &mut Frame, data: &UiData, area: Rect) {
+    let content = Rect {
+        y: area.y + 2,
+        height: area.height.saturating_sub(3),
+        ..area
+    };
+    let avail = content.height as usize;
+    // Grow the charts with the terminal, but never take the nine lines
+    // the bottom grid needs for its first row.
+    let top_h = ((avail * 45) / 100)
+        .clamp(12, 18)
+        .min(avail.saturating_sub(9))
+        .max(1) as u16;
+    let top_area = Rect {
+        height: top_h,
+        ..content
+    };
+    let bottom_area = Rect {
+        y: content.y + top_h,
+        height: content.height.saturating_sub(top_h),
+        ..content
+    };
+    let left_w = if area.width >= 128 { 32 } else { 28 };
+    let cols = Layout::horizontal([
+        Constraint::Length(left_w),
+        Constraint::Length(2),
+        Constraint::Min(0),
+    ])
+    .split(top_area);
+
+    render_header(frame, data, Rect { height: 2, ..area });
+    render_live_charts(frame, data, cols[0]);
+    render_history(frame, data, cols[2]);
+    render_metrics_grid(frame, data, bottom_area);
+    render_footer(
+        frame,
+        data,
+        Rect {
+            y: area.y + area.height - 1,
+            height: 1,
+            ..area
+        },
+    );
+}
+
+fn render_live_charts(frame: &mut Frame, data: &UiData, area: Rect) {
+    if area.height == 0 {
+        return;
+    }
+    let base = area.height / LIVE_SERIES.len() as u16;
+    let mut y = area.y;
+    for (i, label) in LIVE_SERIES.iter().enumerate() {
+        let remaining = area.y + area.height - y;
+        if remaining == 0 {
+            break;
+        }
+        let h = if i + 1 == LIVE_SERIES.len() {
+            remaining
+        } else {
+            base.min(remaining)
+        };
+        if h == 0 {
+            break;
+        }
+        render_live_chart(frame, data, Rect { y, height: h, ..area }, label);
+        y += h;
+    }
+}
+
+/// One live gauge: a label/current-value row with a horizontal bar for the
+/// current reading underneath. The labels match the first six history
+/// series, so Tab still controls the history chart beside them.
+fn render_live_chart(frame: &mut Frame, data: &UiData, area: Rect, label: &str) {
+    let Some(series) = data.history.iter().find(|s| s.label == label) else {
+        return;
+    };
+    let p = data.theme;
+    let cur = series.values.last().copied().flatten();
+    let (text, color) = match (series.kind, cur) {
+        (SeriesKind::Speed, Some(v)) => (
+            format!("{} tok/s", formatters::int(Some(v))),
+            speed_color(p, v),
+        ),
+        (SeriesKind::Load, Some(v)) => (formatters::percent(Some(v)), data.level_color(v)),
+        (SeriesKind::Hit, Some(v)) => {
+            let color = if v >= 0.9 {
+                p.ok
+            } else if v >= 0.5 {
+                ORANGE
+            } else {
+                p.crit
+            };
+            (formatters::percent(Some(v)), color)
+        }
+        (SeriesKind::Time, Some(v)) => (format!("{v:.1} ms"), p.label),
+        (SeriesKind::Count, Some(v)) => (formatters::int(Some(v)), p.label),
+        _ => ("—".to_string(), p.muted),
+    };
+    let head = Line::from(vec![
+        Span::styled(format!("{label:<8}"), data.style(p.label, true)),
+        Span::styled(text, data.style(color, false)),
+    ]);
+    frame.render_widget(Paragraph::new(head), Rect { height: 1, ..area });
+    if area.height < 2 {
+        return;
+    }
+
+    // The row under the label is a gauge for the current value: 0...100%
+    // for loads and hit rates, and relative to the window peak for the
+    // speed series so a 98 tok/s decode still reads against a 450 tok/s
+    // burst.
+    let peak = series
+        .values
+        .iter()
+        .filter_map(|v| *v)
+        .fold(0.0f64, f64::max);
+    let fraction = match (series.kind, cur) {
+        (SeriesKind::Load | SeriesKind::Hit, Some(v)) => Some(v.clamp(0.0, 1.0)),
+        (_, Some(v)) => Some(if peak > 0.0 {
+            (v / peak).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }),
+        _ => None,
+    };
+    let gauge_color = match (cur, fraction) {
+        (Some(v), Some(f)) => data.series_color(series.kind, v, f),
+        _ => p.muted,
+    };
+    let width = area.width as usize;
+    let filled = fraction
+        .map(|f| (f * width as f64).round() as usize)
+        .unwrap_or(0)
+        .min(width);
+    let mut spans: Vec<Span> = Vec::new();
+    if filled > 0 {
+        spans.push(Span::styled(
+            "█".repeat(filled),
+            data.style(gauge_color, false),
+        ));
+    }
+    if width > filled {
+        spans.push(Span::styled(
+            "░".repeat(width - filled),
+            data.style(p.muted, false),
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)),
+        Rect {
+            y: area.y + 1,
+            height: 1,
+            ..area
+        },
+    );
+}
+
+/// The bottom half of the dashboard: three metric columns over three
+/// more, sized so throughput/scheduler/memory get their full rows and
+/// cache/server/requests share the remainder.
+fn render_metrics_grid(frame: &mut Frame, data: &UiData, area: Rect) {
+    if area.height == 0 {
+        return;
+    }
+    let row1_h = area.height.min(9);
+    let row1 = Rect {
+        height: row1_h,
+        ..area
+    };
+    let cols = Layout::horizontal([
+        Constraint::Percentage(40),
+        Constraint::Length(2),
+        Constraint::Percentage(30),
+        Constraint::Length(2),
+        Constraint::Percentage(30),
+    ])
+    .split(row1);
+    render_throughput(frame, data, cols[0]);
+    render_scheduler(frame, data, cols[2]);
+    render_memory(frame, data, cols[4]);
+
+    if area.height > row1_h {
+        let row2 = Rect {
+            y: area.y + row1_h,
+            height: area.height - row1_h,
+            ..area
+        };
+        let cols = Layout::horizontal([
+            Constraint::Percentage(30),
+            Constraint::Length(2),
+            Constraint::Percentage(30),
+            Constraint::Length(2),
+            Constraint::Percentage(40),
+        ])
+        .split(row2);
+        render_cache(frame, data, cols[0]);
+        render_server_extra(frame, data, cols[2]);
+        render_requests(frame, data, cols[4]);
+    }
+}
+
+fn render_throughput(frame: &mut Frame, data: &UiData, area: Rect) {
+    let Some(doc) = &data.snap.status else {
+        return;
+    };
+    let lines: Vec<Line> = throughput_lines(data, doc)
+        .into_iter()
+        .map(Line::from)
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_scheduler(frame: &mut Frame, data: &UiData, area: Rect) {
+    let Some(doc) = &data.snap.status else {
+        return;
+    };
+    let lines: Vec<Line> = scheduler_lines(data, doc, area.width as usize)
+        .into_iter()
+        .map(Line::from)
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_memory(frame: &mut Frame, data: &UiData, area: Rect) {
+    let Some(doc) = &data.snap.status else {
+        return;
+    };
+    let lines: Vec<Line> = memory_lines(data, doc, area.width as usize)
+        .into_iter()
+        .map(Line::from)
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 /// Truncate to `w` columns with a trailing ellipsis, instead of letting
@@ -1043,7 +1254,7 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
     ));
     lines.push(Line::from(title));
 
-    if area.height <= 2 {
+    if area.height <= 3 {
         // Summary mode: oldest age and the request ledger — the two
         // numbers an operator checks first when the rows won't fit.
         let mut summary: Vec<Span> = Vec::new();
@@ -1672,6 +1883,93 @@ mod tests {
             content.contains("[PREFILL]"),
             "the selected tab is bracketed: {content:?}"
         );
+    }
+
+    /// The dashboard puts the six live gauges in the upper-left, the
+    /// history chart beside them, and the metric panels across the bottom.
+    #[test]
+    fn test_dashboard_lays_out_charts_and_metric_grid() {
+        let doc = StatusDoc::parse(
+            br#"{"metrics":{"ttft_ms":{"p50":295.0,"p95":1300.0},
+                 "itl_ms":{"p50":8.5,"p95":27.2},"decode_tokens_per_second":144.0,
+                 "prefill_tokens_per_second":1339.0},
+                 "scheduler":{"queued":0,"prefill":0,"decode":0},
+                 "memory_governor":{"charged_bytes":36200000000,"limit_bytes":50800000000},
+                 "cache":{"hit_rate":0.986},
+                 "disk":{"used_bytes":8200000000,"limit_bytes":32000000000},
+                 "server":{"ane_ffn_state":"off"}}"#,
+        )
+        .unwrap();
+        let mut snap = Snapshot::default();
+        snap.port = Some(8000);
+        snap.status = Some(doc);
+        let series = |label, kind| SeriesView {
+            label,
+            kind,
+            values: (1..=20).map(|v| Some(v as f64 / 20.0)).collect(),
+        };
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: vec![
+                series("DECODE", SeriesKind::Speed),
+                series("PREFILL", SeriesKind::Speed),
+                series("GPU", SeriesKind::Load),
+                series("CPU", SeriesKind::Load),
+                series("RAM", SeriesKind::Load),
+                series("CACHE", SeriesKind::Hit),
+                series("TTFT", SeriesKind::Time),
+                series("ITL", SeriesKind::Time),
+                series("QUEUE", SeriesKind::Count),
+                series("MEM", SeriesKind::Load),
+            ],
+            history_tab: 0,
+            focus: 0,
+        };
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        term.draw(|frame| render(frame, &data)).unwrap();
+        let buffer = term.backend().buffer().clone();
+        let row = |y: u16| -> String {
+            (0..120).map(|x| buffer[(x, y)].symbol()).collect()
+        };
+        let (mut live_x, mut history_x) = (None, None);
+        let (mut top_title, mut bottom_title) = (None, None);
+        for y in 0..30 {
+            let line = row(y);
+            if line.contains("THROUGHPUT") {
+                bottom_title = Some(y);
+            }
+            if line.contains("HISTORY") {
+                history_x = line.find("HISTORY");
+            }
+            if line.contains("DECODE") && top_title.is_none() {
+                top_title = Some(y);
+            }
+            if line.starts_with("DECODE") {
+                live_x = Some(0);
+            }
+        }
+        assert!(top_title.is_some(), "the live gauges start at the top");
+        assert!(live_x.is_some(), "DECODE is stacked at the left edge");
+        assert!(
+            history_x.unwrap_or(0) > 20,
+            "the history chart sits to the right of the live gauges"
+        );
+        assert!(
+            bottom_title.unwrap_or(0) >= 12,
+            "the metric grid fills the bottom"
+        );
+        for title in ["THROUGHPUT", "SCHEDULER", "METAL MEMORY", "CACHE", "REQUESTS"] {
+            assert!(
+                (0..30).any(|y| row(y).contains(title)),
+                "{title} missing from the dashboard"
+            );
+        }
     }
 
     /// The SYSTEM panel is a 2-row × 3-col table of current values.
