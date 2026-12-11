@@ -380,14 +380,14 @@ impl App {
                     values: self.history.values(|s| s.prefill_tps),
                 },
                 SeriesView {
-                    label: "CPU",
-                    kind: SeriesKind::Load,
-                    values: self.history.values(|s| s.cpu),
-                },
-                SeriesView {
                     label: "GPU",
                     kind: SeriesKind::Load,
                     values: self.history.values(|s| s.gpu),
+                },
+                SeriesView {
+                    label: "CPU",
+                    kind: SeriesKind::Load,
+                    values: self.history.values(|s| s.cpu),
                 },
                 SeriesView {
                     label: "RAM",
@@ -633,5 +633,19 @@ mod tests {
         assert!(parse_options(vec!["--interval".into(), "0.01".into()]).is_err());
         assert!(parse_options(vec!["--nope".into()]).is_err());
         assert!(parse_options(vec!["--port".into()]).is_err());
+    }
+
+    /// The history tab strip cycles in the same kind grouping the
+    /// system table stacks: throughput first, then GPU over CPU and
+    /// RAM over CACHE.
+    #[test]
+    fn test_history_tab_order() {
+        let app = App::new(parse_options(vec![]).unwrap());
+        let data = app.ui_data();
+        let labels: Vec<&str> = data.history.iter().map(|s| s.label).collect();
+        assert_eq!(
+            &labels[..6],
+            ["DECODE", "PREFILL", "GPU", "CPU", "RAM", "CACHE"]
+        );
     }
 }
