@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use serde_json::{json, Map, Value};
 
+use crate::alerts::Alert;
 use crate::client::ModelInfo;
 use crate::harness::HarnessConfigState;
 use crate::logtail::{LogEvent, LogRequest};
@@ -32,6 +33,9 @@ pub struct Snapshot {
     pub log_open: Vec<LogRequest>,
     pub log_events: Vec<LogEvent>,
     pub usage: Usage,
+    /// Active alerts from the latest evaluate(); the TUI and --json read
+    /// them from the snapshot.
+    pub alerts: Vec<Alert>,
 }
 
 fn log_request_json(r: &LogRequest) -> Value {
@@ -196,6 +200,11 @@ impl Snapshot {
                 "clock": e.clock,
             })).collect()),
             "system": Value::Object(system),
+            "alerts": Value::Array(self.alerts.iter().map(|a| json!({
+                "id": a.id,
+                "severity": a.severity.as_str(),
+                "message": a.message,
+            })).collect()),
         })
     }
 }
@@ -203,6 +212,7 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alerts::{Alert, Severity};
 
     /// --json pins the contract scripts read: server identity and the
     /// system readings.
@@ -248,6 +258,26 @@ mod tests {
             v["server"]["status"]["strict_thinking"]["thinking_open_at_length"],
             1
         );
+    }
+
+    /// --json always carries the alerts array — empty when nothing is
+    /// firing, and shaped {id, severity, message} when it is.
+    #[test]
+    fn test_snapshot_json_alerts() {
+        let v = Snapshot::default().to_json("0.1.5");
+        assert_eq!(v["alerts"], Value::Array(Vec::new()));
+        let snap = Snapshot {
+            alerts: vec![Alert {
+                id: "ttft",
+                severity: Severity::Warn,
+                message: "ttft p95 61s".into(),
+            }],
+            ..Default::default()
+        };
+        let v = snap.to_json("0.1.5");
+        assert_eq!(v["alerts"][0]["id"], "ttft");
+        assert_eq!(v["alerts"][0]["severity"], "warn");
+        assert_eq!(v["alerts"][0]["message"], "ttft p95 61s");
     }
 
     /// The GPU cell the TUI renders rides along in --json when there is one.

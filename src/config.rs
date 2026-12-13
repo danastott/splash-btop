@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::alerts::AlertConfig;
 use crate::procutil;
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -13,6 +14,10 @@ pub struct AppConfig {
     pub port: Option<u16>,
     pub interval: Option<f64>,
     pub theme: Option<String>,
+    /// Alert thresholds and toggles; `#[serde(default)]` keeps configs
+    /// written before alerts existed loading unchanged.
+    #[serde(default)]
+    pub alerts: AlertConfig,
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -69,12 +74,37 @@ mod tests {
             port: Some(8090),
             interval: Some(0.5),
             theme: Some("dracula".into()),
+            ..Default::default()
         };
         save_to(&saved, &path);
         let loaded = load_from(&path);
         assert_eq!(loaded.port, Some(8090));
         assert_eq!(loaded.interval, Some(0.5));
         assert_eq!(loaded.theme.as_deref(), Some("dracula"));
+        assert_eq!(loaded.alerts, saved.alerts);
+    }
+
+    /// A partial alerts block loads with the rest at their defaults, and
+    /// a config written before alerts existed still loads.
+    #[test]
+    fn test_config_alerts_partial_and_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"alerts":{"bell":true}}"#).unwrap();
+        let loaded = load_from(&path);
+        assert!(loaded.alerts.bell);
+        assert_eq!(
+            loaded.alerts,
+            AlertConfig {
+                bell: true,
+                ..Default::default()
+            }
+        );
+
+        std::fs::write(&path, r#"{"port":8090}"#).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.port, Some(8090));
+        assert_eq!(loaded.alerts, AlertConfig::default());
     }
 
     /// Missing or corrupt configs fall back to the default, never panic.

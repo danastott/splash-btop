@@ -4,6 +4,7 @@
 //! (/status) — throughput, scheduler, memory, cache and the server's own
 //! health counters — read-only, no keys, no configuration changes.
 
+mod alerts;
 mod client;
 mod config;
 mod discovery;
@@ -33,6 +34,7 @@ use ratatui::{
     Terminal,
 };
 
+use crate::alerts::AlertState;
 use crate::client::ModelInfo;
 use crate::discovery::{Attempt, Discovered};
 use crate::history::{History, Sample};
@@ -181,6 +183,11 @@ struct App {
     usage: Usage,
     harness_states: Vec<(String, String, harness::HarnessConfigState)>,
     snap: Snapshot,
+    /// Alert engine: which alerts are active, and the counter baselines
+    /// the delta rules measure against.
+    alert_state: AlertState,
+    /// Ids raised by the latest tick's evaluate — the bell's trigger.
+    alerts_raised: Vec<&'static str>,
     today_done: u64,
     today_output: u64,
     help: bool,
@@ -240,6 +247,8 @@ impl App {
             usage: Usage::default(),
             harness_states: Vec::new(),
             snap: Snapshot::default(),
+            alert_state: AlertState::new(),
+            alerts_raised: Vec::new(),
             today_done: 0,
             today_output: 0,
             help: false,
@@ -395,6 +404,21 @@ impl App {
 
         // 5. The snapshot the TUI and --json render from.
         self.snap = self.build_snapshot();
+
+        // 6. Alerts over the fresh snapshot: they ride in the snapshot
+        //    itself, and the raised ids drive the bell in event_loop.
+        let report = self.alert_state.evaluate(&self.snap, &self.config.alerts);
+        self.alerts_raised = report.raised;
+        self.snap.alerts = report.alerts;
+    }
+
+    /// Ring the terminal bell once per tick when the latest evaluate
+    /// raised a new alert (config `alerts.bell`).
+    fn ring_bell(&self) {
+        if self.config.alerts.bell && !self.alerts_raised.is_empty() {
+            let _ = std::io::stdout().write_all(b"\x07");
+            let _ = std::io::stdout().flush();
+        }
     }
 
     fn build_snapshot(&self) -> Snapshot {
@@ -415,6 +439,9 @@ impl App {
             log_open: self.logtail.open(),
             log_events: self.logtail.events().to_vec(),
             usage: self.usage,
+            // tick() fills this right after building the snapshot, via
+            // the alert engine's evaluate().
+            alerts: Vec::new(),
         }
     }
 
@@ -576,6 +603,7 @@ impl App {
                             KeyCode::Char('r') => {
                                 last_tick = Instant::now();
                                 self.tick();
+                                self.ring_bell();
                                 needs_draw = true;
                             }
                             KeyCode::Char('t') => {
@@ -653,6 +681,7 @@ impl App {
             if Instant::now() - last_tick >= Duration::from_secs_f64(self.interval) {
                 last_tick = Instant::now();
                 self.tick();
+                self.ring_bell();
                 needs_draw = true;
             }
             if needs_draw {
