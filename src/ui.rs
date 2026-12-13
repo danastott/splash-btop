@@ -4602,6 +4602,19 @@ mod tests {
             downsample(&[Some(7.0), Some(8.0)], 5, SeriesKind::Hit, 5),
             vec![None, None, None, Some(7.0), Some(8.0)]
         );
+        // A full window shorter than the chart is stretched to fill it:
+        // each sample owns several columns, the chart reaches the left edge.
+        assert_eq!(
+            downsample(&[Some(1.0), Some(2.0)], 6, SeriesKind::Speed, 2),
+            vec![
+                Some(1.0),
+                Some(1.0),
+                Some(1.0),
+                Some(2.0),
+                Some(2.0),
+                Some(2.0)
+            ]
+        );
         // Empty input: all gap.
         assert_eq!(downsample(&[], 3, SeriesKind::Speed, 3), vec![None; 3]);
     }
