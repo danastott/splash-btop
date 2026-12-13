@@ -8,6 +8,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 
+use crate::alerts::Severity;
 use crate::discovery::Attempt;
 use crate::formatters;
 use crate::harness::HarnessConfigState;
@@ -812,12 +813,17 @@ fn render_header(frame: &mut Frame, data: &UiData, area: Rect) {
     } else {
         line1.push_span(Span::styled("· no server", data.style(p.crit, true)));
     }
-    let right = p.name.to_string();
     let used: usize = line1.iter().map(|s| s.width()).sum();
+    // Active alerts take the right-hand slot the theme name otherwise
+    // holds: an operator needs the warning more than the theme label.
+    let (right, right_style) = match alert_badge(data, w.saturating_sub(used + 2)) {
+        Some((text, color)) => (text, data.style(color, true)),
+        None => (p.name.to_string(), data.style(p.muted, false)),
+    };
     let right_width: usize = right.chars().count();
     if w >= 72 && w > used + right_width + 1 {
         line1.push_span(Span::raw(" ".repeat(w - used - right_width)));
-        line1.push_span(Span::styled(right, data.style(p.muted, false)));
+        line1.push_span(Span::styled(right, right_style));
     }
 
     let mut line2 = Line::default();
@@ -968,6 +974,30 @@ fn render_header(frame: &mut Frame, data: &UiData, area: Rect) {
         ));
     }
     frame.render_widget(Paragraph::new(vec![line1, line2]), area);
+}
+
+/// The header's alert badge: `▲ ` then the active alerts' messages,
+/// critical first (the engine sorts them), ellipsized to `max` columns,
+/// in the worst severity's color. None when nothing is active or the
+/// room is too small to say anything useful.
+fn alert_badge(data: &UiData, max: usize) -> Option<(String, Color)> {
+    const MIN_BADGE: usize = 12;
+    let worst = data.snap.alerts.first()?.severity;
+    if max < MIN_BADGE {
+        return None;
+    }
+    let text = data
+        .snap
+        .alerts
+        .iter()
+        .map(|a| a.message.as_str())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let color = match worst {
+        Severity::Crit => data.theme.crit,
+        Severity::Warn => data.theme.warn,
+    };
+    Some((ellipsize(&format!("▲ {text}"), max), color))
 }
 
 /// The mid-band color: orange between the healthy and the unhealthy.
@@ -3257,6 +3287,7 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alerts::Alert;
 
     /// The HISTORY panel draws one chart per series: every label
     /// present and bars for the samples that exist.
@@ -3495,6 +3526,54 @@ mod tests {
             .map(|y| (0..w).map(|x| buffer[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Active alerts replace the theme name at the header's right edge,
+    /// critical first, and clip with an ellipsis instead of overrunning
+    /// the first line; with none active the theme name stays.
+    #[test]
+    fn test_header_shows_alert_badge() {
+        let render = |alerts: Vec<Alert>, width: u16| {
+            let snap = Snapshot {
+                port: Some(8000),
+                alerts,
+                ..Default::default()
+            };
+            let data = no_tab_data(&snap, false, 0);
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 2)).unwrap();
+            term.draw(|frame| render_header(frame, &data, frame.area()))
+                .unwrap();
+            let text = buffer_text(term.backend().buffer(), width, 2);
+            text.lines().next().unwrap().to_string()
+        };
+        let alert = |id, severity, message: &str| Alert {
+            id,
+            severity,
+            message: message.to_string(),
+        };
+
+        let none = render(vec![], 110);
+        assert!(none.trim_end().ends_with("default"), "{none:?}");
+
+        let two = vec![
+            alert("thermal", Severity::Crit, "thermal critical"),
+            alert("memory", Severity::Warn, "memory 91.0%"),
+        ];
+        let line = render(two.clone(), 110);
+        assert!(
+            line.trim_end()
+                .ends_with("▲ thermal critical · memory 91.0%"),
+            "{line:?}"
+        );
+        assert!(!line.contains("default"), "{line:?}");
+
+        // Narrow: the badge clips to the room left of the server cell.
+        let mut three = two;
+        three.push(alert("queue", Severity::Warn, "oldest wait 45s"));
+        let narrow = render(three, 76);
+        assert!(narrow.contains('…'), "{narrow:?}");
+        assert!(narrow.chars().count() <= 76);
     }
 
     /// splash 1.8.1's engine state rides the SERVER section while it

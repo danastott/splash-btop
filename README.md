@@ -157,6 +157,27 @@ answers as splash (the `instance` block check).
 
 Flags always win. `t` in the TUI cycles the theme and saves it.
 
+### Alerts
+
+Active alerts replace the theme name at the header's right edge
+(`▲ thermal serious · memory 91.0%`, critical first, red for critical and
+yellow for warnings) and are listed under `alerts` in `--json`. The rules:
+server unreachable (critical), thermal `serious`/`critical`, memory pressure
+not `normal`, charged Metal memory near its limit, a queue whose oldest wait
+is too long, TTFT p95 over budget, gated disk writes, a slow engine loop
+tick, and counters that moved since the last look — denied reservations,
+dropped console lines, failed and timed-out requests (held for 30 ticks;
+the first reading after startup only sets the baseline). Tune them in the
+config; every key is optional:
+
+```json
+{ "alerts": { "enabled": true, "bell": false, "ttft_p95_ms": 60000,
+              "queue_wait_secs": 30, "loop_tick_ms": 1000,
+              "mem_warn": 0.90, "mem_crit": 0.97 } }
+```
+
+`bell` rings the terminal bell when a new alert is raised.
+
 ## Development
 
 ```bash
