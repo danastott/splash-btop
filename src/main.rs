@@ -575,7 +575,10 @@ impl App {
         if self.frozen.is_some() {
             self.resume();
         } else {
-            let snap = self.build_snapshot();
+            let mut snap = self.build_snapshot();
+            // build_snapshot() leaves alerts for tick() to fill; carry the
+            // live ones over so the badge does not vanish while frozen.
+            snap.alerts = self.snap.alerts.clone();
             let history = self.history_series();
             self.view.paused = true;
             self.frozen = Some(Frozen { snap, history });
