@@ -527,7 +527,7 @@ fn render_dashboard(frame: &mut Frame, data: &UiData, area: Rect) -> Option<Rect
         height: content.height.saturating_sub(top_h),
         ..content
     };
-    let left_w = if area.width >= 128 { 32 } else { 28 };
+    let left_w = live_gauge_width(area.width);
     let cols = Layout::horizontal([
         Constraint::Length(left_w),
         Constraint::Length(2),
@@ -829,11 +829,27 @@ fn render_scheduler(frame: &mut Frame, data: &UiData, area: Rect) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+/// Width of the live gauge column (and so of every bar gauge) at a
+/// terminal `total` columns wide.
+fn live_gauge_width(total: u16) -> u16 {
+    if total >= 128 {
+        32
+    } else {
+        28
+    }
+}
+
 fn render_memory(frame: &mut Frame, data: &UiData, area: Rect) {
     let Some(doc) = &data.snap.status else {
         return;
     };
-    let lines: Vec<Line> = memory_lines(data, doc, area.width as usize, area.height as usize)
+    let lines: Vec<Line> = memory_lines(
+        data,
+        doc,
+        area.width as usize,
+        area.height as usize,
+        live_gauge_width(frame.area().width) as usize,
+    )
         .into_iter()
         .map(Line::from)
         .collect();
@@ -1140,7 +1156,13 @@ fn render_server(frame: &mut Frame, data: &UiData, area: Rect) {
         .unwrap_or(0);
     let col_width = col_width.max(widest + 2);
 
-    let memory = memory_lines(data, doc, col_width, area.height as usize);
+    let memory = memory_lines(
+        data,
+        doc,
+        col_width,
+        area.height as usize,
+        live_gauge_width(frame.area().width) as usize,
+    );
     chosen.push(&memory);
 
     let mut lines = grid_rows(&chosen, col_width);
@@ -1485,6 +1507,7 @@ fn memory_lines<'a>(
     doc: &StatusDoc,
     width: usize,
     max_rows: usize,
+    gauge_w: usize,
 ) -> Vec<Vec<Span<'a>>> {
     let p = data.theme;
     let mut out: Vec<Vec<Span>> = Vec::new();
@@ -1505,10 +1528,10 @@ fn memory_lines<'a>(
                 ),
                 data.style(data.level_color(fraction), false),
             ));
-            // Flush left and the column's full width, like the live
-            // gauges above it — not tucked under the value column.
+            // Flush left and as long as the live gauges above it (capped
+            // by the column), not tucked under the value column.
             out.push(vec![Span::styled(
-                formatters::bar(Some(fraction), width.max(8)),
+                formatters::bar(Some(fraction), width.min(gauge_w).max(8)),
                 data.style(data.level_color(fraction), false),
             )]);
         }
@@ -4105,7 +4128,7 @@ mod tests {
     }
 
     /// The METAL MEMORY charged gauge starts at the pane's left edge and
-    /// spans its full width, like the live gauges above it, instead of
+    /// is as long as the live gauges above it, instead of
     /// hanging under the value column.
     #[test]
     fn test_memory_gauge_is_flush_left() {
@@ -4128,7 +4151,11 @@ mod tests {
         let charged = rows.iter().position(|r| r.contains("charged")).unwrap();
         let bar: Vec<char> = rows[charged + 1].chars().collect();
         assert!(bar.iter().all(|c| matches!(c, '█' | '░')), "{bar:?}");
-        assert_eq!(bar.len(), width as usize, "gauge spans the pane");
+        assert_eq!(
+            bar.len(),
+            live_gauge_width(width) as usize,
+            "gauge is as long as the live gauges"
+        );
     }
 
     /// The server columns never smash: a long throughput row widens the
