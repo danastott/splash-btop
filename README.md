@@ -85,7 +85,7 @@ splash-btop --no-color
 | `r` | refresh now |
 | `t` | cycle theme (saved to the config) |
 | `Tab` / `Shift-Tab` | pick which history graph the bars show |
-| `1` / `2` / `3` / `4` | focus the server / requests / events / storage pane |
+| `1` / `2` / `3` / `4` / `5` | focus the server / requests / events / storage / host pane |
 | `space` | pause / resume the display (recording continues underneath) |
 | `+` / `-` | zoom the history window (2m → 10m → 1h → 6h) |
 | `j` / `k` (or ↑ / ↓) | move the request selection; scroll the events timeline |
@@ -132,6 +132,10 @@ splash-btop --no-color
   PREFILL tok/s (live batch speed while the phase runs), GPU and CPU,
   RAM and cache hit rate, each column pairing two metrics, each with a
   short gauge; the speed gauges scale against the recent window peak.
+- **Host** — the machine's own numbers: per-core CPU bars with the load
+  average, RAM and swap gauges (swap only while configured) with the
+  GPU, and the server's process tree — the engine child carries the
+  real memory and CPU — as a table with its total. `5` focuses the pane.
 - **History** — the selected metric as a real-time bar chart, newest
   sample on the right. `+` / `-` zoom the window through 2m, 10m, 1h
   and 6h (default 2m); the chart buckets the window down to its

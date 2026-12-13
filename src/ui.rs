@@ -284,7 +284,7 @@ pub fn render_capture(frame: &mut Frame, data: &UiData) -> Option<Rect> {
 // MARK: - Main frame
 
 fn render_main(frame: &mut Frame, data: &UiData, area: Rect) -> Option<Rect> {
-    // Focus mode (1/2/3/4): one pane at a time; header and footer stay.
+    // Focus mode (1/2/3/4/5): one pane at a time; header and footer stay.
     if data.focus != 0 {
         render_header(frame, data, Rect { height: 2, ..area });
         let band = Rect {
@@ -306,6 +306,7 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) -> Option<Rect> {
             }
             3 => render_events(frame, data, band),
             4 => render_storage(frame, data, band),
+            5 => render_host(frame, data, band),
             _ => {}
         }
         render_footer(
@@ -2978,6 +2979,179 @@ fn render_storage(frame: &mut Frame, data: &UiData, area: Rect) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+// MARK: - Host pane
+
+/// The Host pane (focus 5): the machine's own numbers — per-core CPU
+/// with the load average, RAM and swap gauges with the GPU — and the
+/// server's process tree, because splash's engine child carries the
+/// real memory and CPU. Every block is optional: a missing reading or a
+/// server that is down just hides its block.
+fn render_host(frame: &mut Frame, data: &UiData, area: Rect) {
+    let mut lines: Vec<Line> = host_cpu_lines(data, area.width as usize);
+    lines.extend(host_memory_lines(data));
+    lines.extend(host_process_lines(data, area.width as usize));
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// CPU: the header, the load average, and one bar per core in a grid —
+/// two columns once the pane is wide enough for both to keep real bars.
+fn host_cpu_lines<'a>(data: &UiData, w: usize) -> Vec<Line<'a>> {
+    let p = data.theme;
+    let mut lines = vec![Line::from(Span::styled("CPU", data.style(p.label, true)))];
+    if let Some((one, five, fifteen)) = data.snap.usage.load_avg {
+        lines.push(Line::from(kv_spans(
+            data,
+            "load",
+            &format!("{one:.2} {five:.2} {fifteen:.2}"),
+            data.style(p.label, false),
+        )));
+    }
+    let cores = &data.snap.usage.per_core_cpu;
+    if cores.is_empty() {
+        return lines;
+    }
+    let cols = if w >= 96 { 2 } else { 1 };
+    // Bar length: what a column has left after the label and the
+    // percentage, bounded so bars stay readable at every width.
+    let bar_w = (w / cols).saturating_sub(12).clamp(6, 28);
+    let core_rows = |start: usize, fracs: &[f64]| -> Vec<Vec<Span<'static>>> {
+        fracs
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let i = start + i;
+                vec![
+                    Span::styled(format!("c{i:<2} "), data.style(p.muted, false)),
+                    Span::styled(
+                        formatters::bar(Some(*f), bar_w),
+                        data.style(data.level_color(*f), false),
+                    ),
+                    Span::styled(
+                        format!(" {:>4}", formatters::percent(Some(*f))),
+                        data.style(p.label, false),
+                    ),
+                ]
+            })
+            .collect()
+    };
+    if cols == 2 && cores.len() > 2 {
+        // grid_rows pads each column so the right one shares one start.
+        let mid = cores.len().div_ceil(2);
+        let left = core_rows(0, &cores[..mid]);
+        let right = core_rows(mid, &cores[mid..]);
+        lines.extend(grid_rows(&[&left, &right], bar_w + 11));
+    } else {
+        lines.extend(core_rows(0, cores).into_iter().map(Line::from));
+    }
+    lines
+}
+
+/// One MEMORY line: the key, the value text when there is one, then the
+/// bar and the percent in the load color the rest of the TUI uses.
+fn host_gauge<'a>(data: &UiData, key: &str, text: &str, frac: f64) -> Line<'a> {
+    let p = data.theme;
+    let mut spans = kv_spans(data, key, text, data.style(p.label, false));
+    if !text.is_empty() {
+        spans.push(Span::raw("  "));
+    }
+    spans.push(Span::styled(
+        formatters::bar(Some(frac), 12),
+        data.style(data.level_color(frac), false),
+    ));
+    spans.push(Span::styled(
+        format!(" {}", formatters::percent(Some(frac))),
+        data.style(data.level_color(frac), false),
+    ));
+    Line::from(spans)
+}
+
+/// MEMORY: RAM and swap gauges — swap only while the machine has swap
+/// configured — and the GPU fraction.
+fn host_memory_lines<'a>(data: &UiData) -> Vec<Line<'a>> {
+    let p = data.theme;
+    let mut lines = vec![Line::from(Span::styled(
+        "MEMORY",
+        data.style(p.label, true),
+    ))];
+    if let Some(frac) = data.snap.usage.ram() {
+        let text = match (data.snap.usage.memory_used, data.snap.usage.memory_total) {
+            (Some(used), Some(total)) => format!(
+                "{}/{}",
+                formatters::bytes(Some(used as f64)),
+                formatters::bytes(Some(total as f64))
+            ),
+            _ => String::new(),
+        };
+        lines.push(host_gauge(data, "ram", &text, frac));
+    }
+    // Swap with nothing configured reads as absent, not as 0%.
+    if let (Some(used), Some(total)) = (data.snap.usage.swap_used, data.snap.usage.swap_total) {
+        if total > 0 {
+            lines.push(host_gauge(
+                data,
+                "swap",
+                &format!(
+                    "{}/{}",
+                    formatters::bytes(Some(used as f64)),
+                    formatters::bytes(Some(total as f64))
+                ),
+                (used as f64 / total as f64).clamp(0.0, 1.0),
+            ));
+        }
+    }
+    if let Some(gpu) = data.snap.usage.gpu {
+        lines.push(host_gauge(data, "gpu", "", gpu));
+    }
+    lines
+}
+
+/// SPLASH PROCESSES: the server tree's biggest processes — name, pid,
+/// RSS, CPU% — and the tree's total. Hidden entirely while the server
+/// is down: there is nothing to show.
+fn host_process_lines<'a>(data: &UiData, w: usize) -> Vec<Line<'a>> {
+    let p = data.theme;
+    let Some(proc) = &data.snap.process else {
+        return Vec::new();
+    };
+    let mut lines = vec![Line::from(Span::styled(
+        "SPLASH PROCESSES",
+        data.style(p.label, true),
+    ))];
+    // The name takes what is left; pid, RSS and CPU% are fixed columns.
+    let name_w = w.saturating_sub(28).max(6);
+    for e in &proc.processes {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{:<name_w$}", ellipsize(&e.name, name_w)),
+                data.style(p.label, false),
+            ),
+            Span::styled(format!("{:>7}", e.pid), data.style(p.muted, false)),
+            Span::styled(
+                format!("{:>9}", formatters::bytes(Some(e.rss_bytes as f64))),
+                data.style(p.label, false),
+            ),
+            Span::styled(
+                format!("{:>7}", formatters::pct(Some(e.cpu * 100.0), 1)),
+                data.style(p.muted, false),
+            ),
+        ]));
+    }
+    // The total covers the whole tree, not just the four shown.
+    lines.push(Line::from(vec![
+        Span::styled(format!("{:<name_w$}", "total"), data.style(p.label, true)),
+        Span::raw(" ".repeat(7)),
+        Span::styled(
+            format!("{:>9}", formatters::bytes(Some(proc.rss_bytes as f64))),
+            data.style(p.label, true),
+        ),
+        Span::styled(
+            format!("{:>7}", formatters::pct(Some(proc.cpu * 100.0), 1)),
+            data.style(p.label, true),
+        ),
+    ]));
+    lines
+}
+
 // MARK: - System & footer
 
 /// The current values as a 2-row × 3-col table: one cell per metric —
@@ -3330,7 +3504,7 @@ fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
             ("r", "refresh"),
             ("t", "theme"),
             ("tab", "graph"),
-            ("1-4", "panes"),
+            ("1-5", "panes"),
             ("?", "help"),
         ],
         0 if w >= 100 => vec![
@@ -3494,8 +3668,8 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
         ("+ / -", "zoom the history window (2m → 6h)"),
         ("click", "select a history tab"),
         (
-            "1 / 2 / 3 / 4",
-            "focus server / requests / events / storage",
+            "1 / 2 / 3 / 4 / 5",
+            "focus server / requests / events / storage / host",
         ),
         ("j / k · ↑ / ↓", "move the request selection; scroll events"),
         ("Enter", "the selected request's detail"),
@@ -3515,7 +3689,7 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
         "server's own counters. Read-only: it never changes your",
         "server or harness configuration.",
         "",
-        "Focus: 1 server · 2 requests · 3 events · 4 storage. In the",
+        "Focus: 1 server · 2 requests · 3 events · 4 storage · 5 host. In the",
         "requests pane j/k select, Enter opens detail; in events j/k",
         "scroll. +/- zoom the history window (2m–6h); space freezes",
         "the display while recording continues. History persists.",
@@ -3535,6 +3709,8 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
 mod tests {
     use super::*;
     use crate::alerts::Alert;
+    use crate::procstats::{ProcEntry, ProcStats};
+    use crate::sysmon::Usage;
 
     /// The HISTORY panel draws one chart per series: every label
     /// present and bars for the samples that exist.
@@ -5142,6 +5318,83 @@ mod tests {
             history_tab: 0,
             focus,
             view,
+        }
+    }
+
+    /// The Host pane (focus 5): per-core CPU bars with the load average,
+    /// RAM and swap gauges, the GPU, and the server's process tree with
+    /// its total — at a roomy size and at a narrow one.
+    #[test]
+    fn test_host_pane_renders() {
+        let snap = Snapshot {
+            port: Some(8000),
+            usage: Usage {
+                gpu: Some(0.3),
+                memory_used: Some(16 * 1024 * 1024 * 1024),
+                memory_total: Some(48 * 1024 * 1024 * 1024),
+                swap_used: Some(512 * 1024 * 1024),
+                swap_total: Some(8 * 1024 * 1024 * 1024),
+                load_avg: Some((1.5, 1.2, 1.0)),
+                per_core_cpu: vec![0.1, 0.9, 0.5, 0.2, 0.7, 0.3, 0.4, 0.6],
+                ..Default::default()
+            },
+            process: Some(ProcStats {
+                pid: 93793,
+                rss_bytes: 50 * 1024 * 1024 * 1024,
+                cpu: 2.5,
+                processes: vec![
+                    ProcEntry {
+                        pid: 93801,
+                        name: "serve-native".into(),
+                        rss_bytes: 48 * 1024 * 1024 * 1024,
+                        cpu: 2.0,
+                    },
+                    ProcEntry {
+                        pid: 93793,
+                        name: "python3.14".into(),
+                        rss_bytes: 2 * 1024 * 1024 * 1024,
+                        cpu: 0.5,
+                    },
+                ],
+                threads: None,
+            }),
+            ..Default::default()
+        };
+        let data = pane_data(&snap, 5, ViewState::default(), true);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        term.draw(|frame| render(frame, &data)).unwrap();
+        let text = buffer_text(term.backend().buffer(), 120, 30);
+        assert!(text.contains("CPU"));
+        assert!(text.contains("MEMORY"));
+        assert!(text.contains("1.50"), "load average missing: {text}");
+        assert!(text.contains("SPLASH PROCESSES"));
+        assert!(text.contains("serve-native"));
+        assert!(text.contains("total"));
+        // The gauges carry their value and percent — never a debug-
+        // formatted string with quotes around it.
+        let ram_line = text.lines().find(|l| l.starts_with("ram")).unwrap();
+        assert!(ram_line.contains("33%"), "ram gauge: {ram_line}");
+        let gpu_line = text.lines().find(|l| l.starts_with("gpu")).unwrap();
+        assert!(gpu_line.contains("30%"), "gpu gauge: {gpu_line}");
+        assert!(!text.contains('"'), "quoted value in pane: {text}");
+        // The narrow size keeps every block, clipped rather than panicked.
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
+        term.draw(|frame| render(frame, &data)).unwrap();
+    }
+
+    /// The Host pane degrades without panicking across sizes — including
+    /// the 20x5 floor — with and without a server process.
+    #[test]
+    fn test_host_pane_no_panic_across_sizes() {
+        for (w, h) in [(20, 5), (40, 12), (80, 24), (100, 24), (120, 30), (160, 48)] {
+            let snap = Snapshot {
+                port: Some(8000),
+                ..Default::default()
+            };
+            let data = pane_data(&snap, 5, ViewState::default(), false);
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            term.draw(|frame| render(frame, &data)).unwrap();
         }
     }
 

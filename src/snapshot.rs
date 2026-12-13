@@ -9,6 +9,7 @@ use crate::alerts::Alert;
 use crate::client::ModelInfo;
 use crate::harness::HarnessConfigState;
 use crate::logtail::{LogEvent, LogRequest};
+use crate::procstats::ProcStats;
 use crate::status::StatusDoc;
 use crate::sysmon::Usage;
 
@@ -33,6 +34,9 @@ pub struct Snapshot {
     pub log_open: Vec<LogRequest>,
     pub log_events: Vec<LogEvent>,
     pub usage: Usage,
+    /// The server process tree — the pid and its descendants, which
+    /// carry the real memory and CPU — when the server is running.
+    pub process: Option<ProcStats>,
     /// Active alerts from the latest evaluate(); the TUI and --json read
     /// them from the snapshot.
     pub alerts: Vec<Alert>,
@@ -157,8 +161,21 @@ impl Snapshot {
                 }
             }
         }
+        if let Some(used) = self.usage.swap_used {
+            system.insert("swap_used_bytes".into(), json!(used));
+        }
+        if let Some(total) = self.usage.swap_total {
+            system.insert("swap_total_bytes".into(), json!(total));
+        }
+        if let Some((one, five, fifteen)) = self.usage.load_avg {
+            system.insert("load_avg".into(), json!([one, five, fifteen]));
+        }
+        // Empty until the first CPU baseline, like `cpu` itself.
+        if !self.usage.per_core_cpu.is_empty() {
+            system.insert("per_core_cpu".into(), json!(self.usage.per_core_cpu));
+        }
 
-        json!({
+        let mut value = json!({
             "tool": "splash-btop",
             "version": version,
             "timestamp": self.timestamp,
@@ -205,7 +222,23 @@ impl Snapshot {
                 "severity": a.severity.as_str(),
                 "message": a.message,
             })).collect()),
-        })
+        });
+        // The server's process tree rides along when the server is up.
+        if let Some(proc) = &self.process {
+            value["process"] = json!({
+                "pid": proc.pid,
+                "rss_bytes": proc.rss_bytes,
+                "cpu": proc.cpu,
+                "threads": proc.threads,
+                "processes": Value::Array(proc.processes.iter().map(|e| json!({
+                    "pid": e.pid,
+                    "name": e.name,
+                    "rss_bytes": e.rss_bytes,
+                    "cpu": e.cpu,
+                })).collect()),
+            });
+        }
+        value
     }
 }
 
@@ -213,6 +246,7 @@ impl Snapshot {
 mod tests {
     use super::*;
     use crate::alerts::{Alert, Severity};
+    use crate::procstats::{ProcEntry, ProcStats};
 
     /// --json pins the contract scripts read: server identity and the
     /// system readings.
@@ -225,6 +259,7 @@ mod tests {
                 gpu: None,
                 memory_used: Some(1024),
                 memory_total: Some(2048),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -278,6 +313,47 @@ mod tests {
         assert_eq!(v["alerts"][0]["id"], "ttft");
         assert_eq!(v["alerts"][0]["severity"], "warn");
         assert_eq!(v["alerts"][0]["message"], "ttft p95 61s");
+    }
+
+    /// The host extras ride --json — swap, load averages, per-core CPU —
+    /// and the server's process tree as a top-level object, absent while
+    /// the server is down.
+    #[test]
+    fn test_snapshot_json_host_and_process() {
+        let snap = Snapshot {
+            usage: Usage {
+                swap_used: Some(512),
+                swap_total: Some(1024),
+                load_avg: Some((1.0, 2.0, 3.0)),
+                per_core_cpu: vec![0.5, 0.25],
+                ..Default::default()
+            },
+            process: Some(ProcStats {
+                pid: 42,
+                rss_bytes: 1024,
+                cpu: 1.5,
+                processes: vec![ProcEntry {
+                    pid: 42,
+                    name: "splash".into(),
+                    rss_bytes: 1024,
+                    cpu: 1.5,
+                }],
+                threads: None,
+            }),
+            ..Default::default()
+        };
+        let v = snap.to_json("0.1.5");
+        assert_eq!(v["system"]["swap_used_bytes"], 512);
+        assert_eq!(v["system"]["swap_total_bytes"], 1024);
+        assert_eq!(v["system"]["load_avg"], json!([1.0, 2.0, 3.0]));
+        assert_eq!(v["system"]["per_core_cpu"], json!([0.5, 0.25]));
+        assert_eq!(v["process"]["pid"], 42);
+        assert_eq!(v["process"]["rss_bytes"], 1024);
+        assert_eq!(v["process"]["processes"][0]["name"], "splash");
+        assert!(Snapshot::default()
+            .to_json("0.1.5")
+            .get("process")
+            .is_none());
     }
 
     /// The GPU cell the TUI renders rides along in --json when there is one.
