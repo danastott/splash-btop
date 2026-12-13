@@ -1505,13 +1505,12 @@ fn memory_lines<'a>(
                 ),
                 data.style(data.level_color(fraction), false),
             ));
-            let bar_width = width.saturating_sub(12).max(8);
-            out.push(kv_spans(
-                data,
-                "",
-                &formatters::bar(Some(fraction), bar_width),
+            // Flush left and the column's full width, like the live
+            // gauges above it — not tucked under the value column.
+            out.push(vec![Span::styled(
+                formatters::bar(Some(fraction), width.max(8)),
                 data.style(data.level_color(fraction), false),
-            ));
+            )]);
         }
     }
     if let Some(allocated) = doc.allocated_bytes() {
@@ -4103,6 +4102,33 @@ mod tests {
             (queued, queued, queued),
             "scheduler labels share one column start"
         );
+    }
+
+    /// The METAL MEMORY charged gauge starts at the pane's left edge and
+    /// spans its full width, like the live gauges above it, instead of
+    /// hanging under the value column.
+    #[test]
+    fn test_memory_gauge_is_flush_left() {
+        let doc = StatusDoc::parse(
+            br#"{"memory_governor":{"charged_bytes":43800000000,"limit_bytes":50800000000}}"#,
+        )
+        .unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            ..Default::default()
+        };
+        let data = no_tab_data(&snap, false, 0);
+        let width = 36u16;
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 4)).unwrap();
+        term.draw(|frame| render_memory(frame, &data, frame.area()))
+            .unwrap();
+        let text = buffer_text(term.backend().buffer(), width, 4);
+        let rows: Vec<&str> = text.lines().collect();
+        let charged = rows.iter().position(|r| r.contains("charged")).unwrap();
+        let bar: Vec<char> = rows[charged + 1].chars().collect();
+        assert!(bar.iter().all(|c| matches!(c, '█' | '░')), "{bar:?}");
+        assert_eq!(bar.len(), width as usize, "gauge spans the pane");
     }
 
     /// The server columns never smash: a long throughput row widens the
