@@ -94,7 +94,8 @@ splash-btop --no-color
 - **Header** — server, port, pid, uptime; the served model, context,
   modalities, ready/thermal/pressure state.
 - **Throughput** — prefill and decode tok/s, current
-  batch speed, TTFT, ITL and decode-gap percentiles, total output
+  batch speed, TTFT, ITL and decode-gap percentiles (splash 1.8.1+
+  counts the engine's GPU-share pauses among the gaps), total output
   tokens, DFlash2 draft acceptance.
 - **Scheduler** — active state (idle/prefilling/decoding),
   queued/prefilling/decoding, admission waits, HTTP and
@@ -105,7 +106,9 @@ splash-btop --no-color
 - **Server** — the menu bar's server-side counters: ANE state and
   share, SSD weight reads, event-loop age and tick, weights released /
   restored, and TODAY: today's completed requests and output tokens
-  against a persisted baseline of the lifetime counters.
+  against a persisted baseline of the lifetime counters. splash 1.8.1
+  adds the engine's GPU time share (Energy Mode) and strict-thinking
+  mode; the panel shows each while it differs from the default.
 - **Requests** — live in-flight requests from `/status` (tokens, phase,
   age), finished requests from the server log when one exists, and the
   lifetime counters.

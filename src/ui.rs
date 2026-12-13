@@ -258,8 +258,17 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) -> Option<Rect> {
         .map(|doc| cache_rows(data, doc).len())
         .unwrap_or(0);
     // The SERVER section: the server's own counters the TUI did not show
-    // before (ANE, SSD reads, loop health, weights) plus TODAY.
-    let server_x_h = if data.snap.status.is_some() { 6 } else { 0 };
+    // before (ANE, SSD reads, loop health, weights) plus TODAY, plus
+    // splash 1.8.1's engine-state rows while the server reports them.
+    let server_x_h = data
+        .snap
+        .status
+        .as_ref()
+        .map(|doc| {
+            6 + usize::from(gpu_share_value(doc).is_some())
+                + usize::from(strict_thinking_value(doc).is_some())
+        })
+        .unwrap_or(0);
 
     struct Section {
         sticky: i64,
@@ -623,10 +632,19 @@ fn render_metrics_grid(frame: &mut Frame, data: &UiData, area: Rect) {
     .split(row1);
     // The first column is the resources stack: METAL MEMORY over the
     // compact SERVER summary, directly beneath the resource gauges. The
-    // full SERVER section needs the wide layout.
+    // full SERVER section needs the wide layout. The summary grows a
+    // third line — the memory stack one row less — only when splash
+    // 1.8.1's engine state has something to show.
+    let server_h = 2 + usize::from(
+        data.snap
+            .status
+            .as_ref()
+            .and_then(server_state_line)
+            .is_some(),
+    );
     let first = Layout::vertical([
-        Constraint::Length(row1_h.saturating_sub(2)),
-        Constraint::Length(2),
+        Constraint::Length(row1_h.saturating_sub(server_h as u16)),
+        Constraint::Length(server_h as u16),
     ])
     .split(cols[0]);
     render_memory(frame, data, first[0]);
@@ -654,7 +672,9 @@ fn render_metrics_grid(frame: &mut Frame, data: &UiData, area: Rect) {
 }
 
 /// A two-line SERVER summary for the narrower dashboard, where the full
-/// section does not fit beside a full-width requests panel.
+/// section does not fit beside a full-width requests panel — three lines
+/// when splash 1.8.1's engine state has something to say, the extra line
+/// clipping away where the area holds only two.
 fn render_server_compact(frame: &mut Frame, data: &UiData, area: Rect) {
     let p = data.theme;
     let mut lines = vec![Line::from(Span::styled(
@@ -675,6 +695,9 @@ fn render_server_compact(frame: &mut Frame, data: &UiData, area: Rect) {
             Span::styled(" · ", data.style(p.muted, false)),
             Span::styled(today, data.style(p.label, false)),
         ]));
+    }
+    if let Some(state) = data.snap.status.as_ref().and_then(server_state_line) {
+        lines.push(Line::from(Span::styled(state, data.style(p.label, false))));
     }
     frame.render_widget(Paragraph::new(lines), area);
 }
@@ -1413,6 +1436,62 @@ fn cache_rows<'a>(data: &UiData, doc: &StatusDoc) -> Vec<Vec<Span<'a>>> {
 
 // MARK: - Server
 
+/// The SERVER panel's GPU-time-share value, when splash 1.8.1's engine
+/// reports a share below the unthrottled default of 100 — a row for the
+/// default is noise. This is the server's own share of GPU time (Energy
+/// Mode), not the host's GPU utilization the gauges show; the
+/// milliseconds paused to pay owed pauses ride as a suffix when any.
+fn gpu_share_value(doc: &StatusDoc) -> Option<String> {
+    let percent = doc.gpu_share_percent()?;
+    if percent >= 100 {
+        return None;
+    }
+    let mut value = format!("{percent}%");
+    if let Some(paused) = doc.gpu_share_paused_ms() {
+        if paused > 0.0 {
+            value.push_str(&format!(" · {} paused", formatters::ms(Some(paused))));
+        }
+    }
+    Some(value)
+}
+
+/// The SERVER panel's strict-thinking value when the mode is not the
+/// default off, with the requests counter the server has kept since
+/// start.
+fn strict_thinking_value(doc: &StatusDoc) -> Option<String> {
+    let mode = doc.strict_thinking_mode()?;
+    if mode == "off" {
+        return None;
+    }
+    let mut value = mode.to_string();
+    if let Some(requests) = doc.strict_thinking_requests() {
+        value.push_str(&format!(
+            " · {} req",
+            formatters::int(Some(requests as f64))
+        ));
+    }
+    Some(value)
+}
+
+/// The compact SERVER summary's engine-state line: the GPU share and the
+/// strict mode, each only away from its default, in one row the narrow
+/// column can carry. The requests counter stays in the wide panel, for
+/// want of column width.
+fn server_state_line(doc: &StatusDoc) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(value) = gpu_share_value(doc) {
+        parts.push(format!("gpu {value}"));
+    }
+    if let Some(mode) = doc.strict_thinking_mode().filter(|m| *m != "off") {
+        parts.push(format!("strict {mode}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
 /// The SERVER section: splashmenubar's server-side counters that /status
 /// carries and this TUI did not show — ANE placement, SSD weight reads,
 /// event-loop health, weights state — plus TODAY, the day's counts against
@@ -1462,8 +1541,10 @@ fn render_server_extra(frame: &mut Frame, data: &UiData, area: Rect) {
     );
     let mut lines = vec![title];
     // Health first — the loop's age and tick are the server's vital
-    // signs; weights state and today's counts follow; the diagnostics
-    // (ANE placement, SSD weight reads) trail.
+    // signs; weights state and today's counts follow; splash 1.8.1's
+    // engine state (GPU share, strict thinking) rides while it differs
+    // from the default; the diagnostics (ANE placement, SSD weight
+    // reads) trail.
     lines.push(Line::from(kv_spans(
         data,
         "health",
@@ -1482,6 +1563,22 @@ fn render_server_extra(frame: &mut Frame, data: &UiData, area: Rect) {
         &today,
         data.style(p.label, false),
     )));
+    if let Some(value) = gpu_share_value(doc) {
+        lines.push(Line::from(kv_spans(
+            data,
+            "gpu share",
+            &value,
+            data.style(p.label, false),
+        )));
+    }
+    if let Some(value) = strict_thinking_value(doc) {
+        lines.push(Line::from(kv_spans(
+            data,
+            "strict",
+            &value,
+            data.style(p.label, false),
+        )));
+    }
     lines.push(Line::from(kv_spans(
         data,
         "ane",
@@ -2487,6 +2584,164 @@ mod tests {
             memory_x < throughput_x,
             "resources lead the wide grid: {grid_line:?}"
         );
+    }
+
+    /// The rendered buffer's text, its rows joined with newlines.
+    fn buffer_text(buffer: &ratatui::buffer::Buffer, w: u16, h: u16) -> String {
+        (0..h)
+            .map(|y| (0..w).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// splash 1.8.1's engine state rides the SERVER section while it
+    /// differs from the default: the GPU time share below 100 with its
+    /// paused time, strict thinking not off with its requests counter.
+    #[test]
+    fn test_server_panel_shows_engine_state() {
+        let doc = StatusDoc::parse(
+            br#"{"gpu_share":{"percent":75,"paused_ms":1500.0},
+                 "strict_thinking":{"mode":"auto","requests":12}}"#,
+        )
+        .unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            ..Default::default()
+        };
+        let data = no_tab_data(&snap, false, 0);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 10)).unwrap();
+        term.draw(|frame| render_server_extra(frame, &data, frame.area()))
+            .unwrap();
+        let content = buffer_text(term.backend().buffer(), 120, 10);
+        assert!(
+            content.contains("gpu share   75% · 1.5 s paused"),
+            "the share and its paused time: {content:?}"
+        );
+        assert!(
+            content.contains("strict      auto · 12 req"),
+            "the mode and its counter: {content:?}"
+        );
+    }
+
+    /// The unthrottled default — a 100 share — and the default mode, off,
+    /// are not news: neither row appears.
+    #[test]
+    fn test_server_panel_hides_default_engine_state() {
+        let doc = StatusDoc::parse(
+            br#"{"gpu_share":{"percent":100,"paused_ms":0.0},
+                 "strict_thinking":{"mode":"off","requests":0}}"#,
+        )
+        .unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            ..Default::default()
+        };
+        let data = no_tab_data(&snap, false, 0);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 10)).unwrap();
+        term.draw(|frame| render_server_extra(frame, &data, frame.area()))
+            .unwrap();
+        let content = buffer_text(term.backend().buffer(), 120, 10);
+        assert!(
+            !content.contains("gpu share"),
+            "the default share is noise: {content:?}"
+        );
+        assert!(
+            !content.contains("strict"),
+            "the default mode is noise: {content:?}"
+        );
+    }
+
+    /// A share below 100 with no paused time shows the bare percent; a
+    /// strict mode with no counter shows the mode alone.
+    #[test]
+    fn test_server_panel_engine_state_minimal() {
+        let doc =
+            StatusDoc::parse(br#"{"gpu_share":{"percent":50},"strict_thinking":{"mode":"on"}}"#)
+                .unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            ..Default::default()
+        };
+        let data = no_tab_data(&snap, false, 0);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 10)).unwrap();
+        term.draw(|frame| render_server_extra(frame, &data, frame.area()))
+            .unwrap();
+        let content = buffer_text(term.backend().buffer(), 120, 10);
+        assert!(content.contains("gpu share   50%"));
+        assert!(!content.contains("paused"));
+        assert!(content.contains("strict      on"));
+    }
+
+    /// The narrow dashboard's SERVER summary carries the 1.8.1 engine
+    /// state on a third line.
+    #[test]
+    fn test_compact_server_carries_engine_state() {
+        let doc = StatusDoc::parse(
+            br#"{"loop":{"max_tick_ms":1200},
+                 "gpu_share":{"percent":75,"paused_ms":1500.0},
+                 "strict_thinking":{"mode":"auto","requests":12}}"#,
+        )
+        .unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            ..Default::default()
+        };
+        let data = no_tab_data(&snap, false, 0);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 3)).unwrap();
+        term.draw(|frame| render_server_compact(frame, &data, frame.area()))
+            .unwrap();
+        let content = buffer_text(term.backend().buffer(), 60, 3);
+        assert!(content.contains("SERVER"));
+        assert!(content.contains("tick 1.2 s"));
+        assert!(
+            content.contains("gpu 75% · 1.5 s paused · strict auto"),
+            "the engine state rides the summary: {content:?}"
+        );
+    }
+
+    /// Without the 1.8.1 blocks the summary keeps its two-line shape.
+    #[test]
+    fn test_compact_server_without_engine_state() {
+        let doc = StatusDoc::parse(br#"{"loop":{"max_tick_ms":1200}}"#).unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            ..Default::default()
+        };
+        let data = no_tab_data(&snap, false, 0);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 3)).unwrap();
+        term.draw(|frame| render_server_compact(frame, &data, frame.area()))
+            .unwrap();
+        let content = buffer_text(term.backend().buffer(), 60, 3);
+        assert!(content.contains("tick 1.2 s"));
+        assert!(!content.contains("gpu "));
+        assert!(!content.contains("strict"));
+    }
+
+    /// On a short terminal the SERVER section keeps its compact summary
+    /// with the 1.8.1 engine state present: the section's budget grows
+    /// with its rows, and where they no longer fit the summary degrades
+    /// rather than vanishing.
+    #[test]
+    fn test_short_terminal_keeps_engine_state() {
+        let doc = StatusDoc::parse(
+            br#"{"loop":{"max_tick_ms":1200},
+                 "gpu_share":{"percent":75,"paused_ms":1500.0}}"#,
+        )
+        .unwrap();
+        let snap = Snapshot {
+            port: Some(8000),
+            status: Some(doc),
+            ..Default::default()
+        };
+        let data = no_tab_data(&snap, false, 0);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        term.draw(|frame| render(frame, &data)).unwrap();
+        let content = buffer_text(term.backend().buffer(), 80, 24);
+        assert!(
+            content.contains("SERVER"),
+            "the summary survives: {content:?}"
+        );
+        assert!(content.contains("tick 1.2 s"));
     }
 
     /// A cramped gauge column degrades visibly: every gauge that still

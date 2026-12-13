@@ -226,6 +226,30 @@ mod tests {
         assert_eq!(v["system"]["memory"], 0.5);
     }
 
+    /// splash 1.8.1's new /status blocks ride through --json untouched.
+    #[test]
+    fn test_snapshot_json_passes_new_status_blocks() {
+        let doc = StatusDoc::parse(
+            br#"{"gpu_share":{"percent":75,"paused_ms":1234.0},
+                 "strict_thinking":{"mode":"auto","requests":12,
+                   "thinking_open_at_length":1}}"#,
+        )
+        .unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            ..Default::default()
+        };
+        let v = snap.to_json("0.1.5");
+        assert_eq!(v["server"]["status"]["gpu_share"]["percent"], 75);
+        assert_eq!(v["server"]["status"]["gpu_share"]["paused_ms"], 1234.0);
+        assert_eq!(v["server"]["status"]["strict_thinking"]["mode"], "auto");
+        assert_eq!(v["server"]["status"]["strict_thinking"]["requests"], 12);
+        assert_eq!(
+            v["server"]["status"]["strict_thinking"]["thinking_open_at_length"],
+            1
+        );
+    }
+
     /// The GPU cell the TUI renders rides along in --json when there is one.
     #[test]
     fn test_snapshot_json_gpu() {

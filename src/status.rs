@@ -236,6 +236,26 @@ impl StatusDoc {
             .collect()
     }
 
+    // MARK: - Engine state (splash 1.8.1)
+
+    // The engine's target share of GPU time — Energy Mode's
+    // High Performance / Balanced / Power Saver — with the milliseconds
+    // it has paused since engine start to pay its owed pauses, and the
+    // strict-thinking mode with its since-start request counters. A 1.8.0
+    // document carries none of these; every read stays optional.
+
+    int_accessors! {
+        gpu_share_percent => ["gpu_share", "percent"],
+        strict_thinking_requests => ["strict_thinking", "requests"],
+        strict_thinking_open_at_length => ["strict_thinking", "thinking_open_at_length"],
+    }
+    num_accessors! {
+        gpu_share_paused_ms => ["gpu_share", "paused_ms"],
+    }
+    str_accessors! {
+        strict_thinking_mode => ["strict_thinking", "mode"],
+    }
+
     // MARK: - Memory
 
     num_accessors! {
@@ -441,6 +461,61 @@ mod tests {
         let no =
             StatusDoc::parse(br#"{"instance":{"pid":1},"disk":{"writes_gated":"no"}}"#).unwrap();
         assert!(!no.disk_writes_gated());
+    }
+
+    /// splash 1.8.1 added these blocks to /status: the engine's GPU time
+    /// share and the strict-thinking mode with its counters.
+    const FIXTURE_181: &str = r#"{
+      "schema_version": 8,
+      "ready": true,
+      "gpu_share": { "percent": 75, "paused_ms": 1234.5 },
+      "strict_thinking": {
+        "mode": "auto",
+        "requests": 12,
+        "thinking_open_at_length": 1
+      }
+    }"#;
+
+    #[test]
+    fn test_engine_state_181() {
+        let doc = StatusDoc::parse(FIXTURE_181.as_bytes()).unwrap();
+        assert_eq!(doc.gpu_share_percent(), Some(75));
+        assert_eq!(doc.gpu_share_paused_ms(), Some(1234.5));
+        assert_eq!(doc.strict_thinking_mode(), Some("auto"));
+        assert_eq!(doc.strict_thinking_requests(), Some(12));
+        assert_eq!(doc.strict_thinking_open_at_length(), Some(1));
+    }
+
+    #[test]
+    fn test_engine_state_absent_and_mistyped() {
+        // A 1.8.0 document carries neither block.
+        let doc = doc();
+        assert_eq!(doc.gpu_share_percent(), None);
+        assert_eq!(doc.gpu_share_paused_ms(), None);
+        assert_eq!(doc.strict_thinking_mode(), None);
+        assert_eq!(doc.strict_thinking_requests(), None);
+        assert_eq!(doc.strict_thinking_open_at_length(), None);
+
+        // Mistyped values read as None and never fail the document.
+        let doc = StatusDoc::parse(
+            br#"{"gpu_share": {"percent": "75", "paused_ms": {"ms": 1}},
+                 "strict_thinking": {"mode": {"on": true}, "requests": "12"}}"#,
+        )
+        .unwrap();
+        assert_eq!(doc.gpu_share_percent(), None);
+        assert_eq!(doc.gpu_share_paused_ms(), None);
+        assert_eq!(doc.strict_thinking_mode(), None);
+        assert_eq!(doc.strict_thinking_requests(), None);
+        assert_eq!(doc.strict_thinking_open_at_length(), None);
+    }
+
+    #[test]
+    fn test_engine_state_integer_json() {
+        // The engine writes percent as a whole number and paused_ms as a
+        // float; either numeric JSON form reads.
+        let doc = StatusDoc::parse(br#"{"gpu_share": {"percent": 50, "paused_ms": 0}}"#).unwrap();
+        assert_eq!(doc.gpu_share_percent(), Some(50));
+        assert_eq!(doc.gpu_share_paused_ms(), Some(0.0));
     }
 
     #[test]
