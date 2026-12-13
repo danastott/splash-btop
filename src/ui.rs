@@ -850,9 +850,9 @@ fn render_memory(frame: &mut Frame, data: &UiData, area: Rect) {
         area.height as usize,
         live_gauge_width(frame.area().width) as usize,
     )
-        .into_iter()
-        .map(Line::from)
-        .collect();
+    .into_iter()
+    .map(Line::from)
+    .collect();
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -4149,7 +4149,7 @@ mod tests {
         let text = buffer_text(term.backend().buffer(), width, 4);
         let rows: Vec<&str> = text.lines().collect();
         let charged = rows.iter().position(|r| r.contains("charged")).unwrap();
-        let bar: Vec<char> = rows[charged + 1].chars().collect();
+        let bar: Vec<char> = rows[charged + 1].trim_end().chars().collect();
         assert!(bar.iter().all(|c| matches!(c, '█' | '░')), "{bar:?}");
         assert_eq!(
             bar.len(),
