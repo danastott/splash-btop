@@ -191,6 +191,13 @@ impl StatusDoc {
     }
     num_accessors! {
         admission_oldest_wait_ms => ["admission", "oldest_wait_ms"],
+        admission_stalled_wait_ms => ["admission", "stalled_wait_ms"],
+    }
+    int_accessors! {
+        admission_waiting_memory => ["admission", "waiting_memory"],
+        admission_waiting_concurrency => ["admission", "waiting_concurrency"],
+        admission_held_behind_refusal => ["admission", "held_behind_refusal"],
+        admission_suspended => ["admission", "suspended"],
     }
 
     pub fn active_requests(&self) -> Vec<ActiveRequest> {
@@ -287,9 +294,21 @@ impl StatusDoc {
         kv_pages_free => ["kv", "pages_free"],
         state_entries => ["state", "entries"],
         state_in_use => ["state", "in_use"],
+        kv_spill_pages_spilled => ["kv_spill", "pages", "spilled"],
+        image_cache_entries => ["image_cache", "entries"],
+        image_encodes => ["images", "encodes"],
+        grammar_cache_entries => ["grammar_cache", "entries"],
+        grammar_cache_hits => ["grammar_cache", "hits"],
+        grammar_cache_misses => ["grammar_cache", "misses"],
+        draft_context_resets => ["draft_context", "resets"],
+        console_dropped_lines => ["console", "dropped_lines"],
+        // The damage counter lives under `disk` in schema 8.
+        disk_checksum_failures => ["disk", "damage", "checksum_failures"],
     }
     num_accessors! {
         kv_allocated_bytes => ["kv", "allocated_bytes"],
+        kv_active_bytes => ["kv", "active_bytes"],
+        kv_reclaimable_bytes => ["kv", "reclaimable_bytes"],
         state_bytes => ["state", "bytes"],
         cache_block_hit_rate => ["cache", "hit_rate"],
         cache_token_hit_rate => ["cache", "token_hit_rate"],
@@ -300,6 +319,15 @@ impl StatusDoc {
         disk_limit_bytes => ["disk", "limit_bytes"],
         disk_volume_available_bytes => ["disk", "volume_available_bytes"],
         disk_written_last_hour_bytes => ["disk", "written_last_hour_bytes"],
+        disk_written_last_day_bytes => ["disk", "written_last_day_bytes"],
+        disk_write_budget_bytes => ["disk", "write_budget_bytes"],
+        disk_writes_deferred_ms => ["disk", "writes_deferred_ms"],
+        kv_spill_spilled_bytes => ["kv_spill", "pages", "spilled_bytes"],
+        kv_spill_quota_active_limit_bytes => ["kv_spill", "quota", "active_limit_bytes"],
+        kv_spill_quota_committed_bytes => ["kv_spill", "quota", "committed_bytes"],
+        kv_spill_restore_p95_ms => ["kv_spill", "restores", "ms", "p95"],
+        image_cache_bytes => ["image_cache", "bytes"],
+        image_cache_budget_bytes => ["image_cache", "budget_bytes"],
     }
 
     /// splash reports `disk.writes_gated` as a yes/no string in some schema
@@ -451,6 +479,99 @@ mod tests {
         assert_eq!(active[0].max_new_tokens, 3000);
         assert_eq!(active[0].kv_mode, "resident");
         assert!((active[0].age_ms - 3024.7).abs() < 0.1);
+    }
+
+    /// The admission, spill and cache-detail blocks the storage and
+    /// scheduler panes read — the shape a live splash 1.8.1 server
+    /// reports (verified against GET /status).
+    const FIXTURE_SURFACE: &str = r#"{
+      "admission": {
+        "waiting": 2, "waiting_memory": 1, "waiting_concurrency": 1,
+        "oldest_wait_ms": 3200.0, "stalled_wait_ms": 1500.5,
+        "held_behind_refusal": 1, "suspended": 0
+      },
+      "disk": {
+        "write_budget_bytes": 34359738368.0,
+        "written_last_day_bytes": 3670507520.0,
+        "writes_deferred_ms": 85.364,
+        "damage": { "checksum_failures": 2, "cut_copies": 0 }
+      },
+      "kv": { "active_bytes": 994836480.0, "reclaimable_bytes": 5242880.0 },
+      "kv_spill": {
+        "pages": { "spilled": 3, "spilled_bytes": 1059840 },
+        "quota": { "active_limit_bytes": 34359738368.0, "committed_bytes": 737476608.0 },
+        "restores": { "ms": { "p95": 32.768 } }
+      },
+      "image_cache": { "entries": 4, "bytes": 1048576.0, "budget_bytes": 268435456.0 },
+      "images": { "encodes": 12 },
+      "grammar_cache": { "entries": 2, "hits": 5, "misses": 1 },
+      "draft_context": { "resets": 68 },
+      "console": { "dropped_lines": 3 }
+    }"#;
+
+    #[test]
+    fn test_surface_accessors() {
+        let doc = StatusDoc::parse(FIXTURE_SURFACE.as_bytes()).unwrap();
+        assert_eq!(doc.admission_waiting_memory(), Some(1));
+        assert_eq!(doc.admission_waiting_concurrency(), Some(1));
+        assert_eq!(doc.admission_stalled_wait_ms(), Some(1500.5));
+        assert_eq!(doc.admission_held_behind_refusal(), Some(1));
+        assert_eq!(doc.admission_suspended(), Some(0));
+        assert_eq!(doc.disk_write_budget_bytes(), Some(34_359_738_368.0));
+        assert_eq!(doc.disk_written_last_day_bytes(), Some(3_670_507_520.0));
+        assert_eq!(doc.disk_writes_deferred_ms(), Some(85.364));
+        assert_eq!(doc.disk_checksum_failures(), Some(2));
+        assert_eq!(doc.kv_active_bytes(), Some(994_836_480.0));
+        assert_eq!(doc.kv_reclaimable_bytes(), Some(5_242_880.0));
+        assert_eq!(doc.kv_spill_pages_spilled(), Some(3));
+        assert_eq!(doc.kv_spill_spilled_bytes(), Some(1_059_840.0));
+        assert_eq!(
+            doc.kv_spill_quota_active_limit_bytes(),
+            Some(34_359_738_368.0)
+        );
+        assert_eq!(doc.kv_spill_quota_committed_bytes(), Some(737_476_608.0));
+        assert_eq!(doc.kv_spill_restore_p95_ms(), Some(32.768));
+        assert_eq!(doc.image_cache_entries(), Some(4));
+        assert_eq!(doc.image_cache_bytes(), Some(1_048_576.0));
+        assert_eq!(doc.image_cache_budget_bytes(), Some(268_435_456.0));
+        assert_eq!(doc.image_encodes(), Some(12));
+        assert_eq!(doc.grammar_cache_entries(), Some(2));
+        assert_eq!(doc.grammar_cache_hits(), Some(5));
+        assert_eq!(doc.grammar_cache_misses(), Some(1));
+        assert_eq!(doc.draft_context_resets(), Some(68));
+        assert_eq!(doc.console_dropped_lines(), Some(3));
+    }
+
+    /// A document without the surface blocks reads None everywhere —
+    /// every pane row stays conditional on the field it shows.
+    #[test]
+    fn test_surface_accessors_absent() {
+        let doc = doc();
+        assert_eq!(doc.admission_waiting_memory(), None);
+        assert_eq!(doc.admission_waiting_concurrency(), None);
+        assert_eq!(doc.admission_stalled_wait_ms(), None);
+        assert_eq!(doc.admission_held_behind_refusal(), None);
+        assert_eq!(doc.admission_suspended(), None);
+        assert_eq!(doc.disk_write_budget_bytes(), None);
+        assert_eq!(doc.disk_written_last_day_bytes(), None);
+        assert_eq!(doc.disk_writes_deferred_ms(), None);
+        assert_eq!(doc.disk_checksum_failures(), None);
+        assert_eq!(doc.kv_active_bytes(), None);
+        assert_eq!(doc.kv_reclaimable_bytes(), None);
+        assert_eq!(doc.kv_spill_pages_spilled(), None);
+        assert_eq!(doc.kv_spill_spilled_bytes(), None);
+        assert_eq!(doc.kv_spill_quota_active_limit_bytes(), None);
+        assert_eq!(doc.kv_spill_quota_committed_bytes(), None);
+        assert_eq!(doc.kv_spill_restore_p95_ms(), None);
+        assert_eq!(doc.image_cache_entries(), None);
+        assert_eq!(doc.image_cache_bytes(), None);
+        assert_eq!(doc.image_cache_budget_bytes(), None);
+        assert_eq!(doc.image_encodes(), None);
+        assert_eq!(doc.grammar_cache_entries(), None);
+        assert_eq!(doc.grammar_cache_hits(), None);
+        assert_eq!(doc.grammar_cache_misses(), None);
+        assert_eq!(doc.draft_context_resets(), None);
+        assert_eq!(doc.console_dropped_lines(), None);
     }
 
     #[test]

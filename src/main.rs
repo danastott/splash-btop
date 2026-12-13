@@ -85,7 +85,8 @@ options:
   --version          print the version
 
 keys:
-  q quit · r refresh · t theme · Tab graph · 1/2/0 focus · ? help
+  q quit · r refresh · t theme · Tab graph · 1/2/3/4 focus · j/k move ·
+  Enter details · 0 back · ? help
 
 discovery order: --port (forces it), $SPLASH_PORT, splash's
 serve-<port>.json records, running splash server processes, then common
@@ -185,6 +186,9 @@ struct App {
     today_output: u64,
     help: bool,
     tick_count: u64,
+    /// Transient view state the keys drive: pane selection, the requests
+    /// pane's selection and overlay, the events pane's scroll.
+    view: ui::ViewState,
 }
 
 impl App {
@@ -244,6 +248,7 @@ impl App {
             today_output: 0,
             help: false,
             tick_count: 0,
+            view: ui::ViewState::default(),
         }
     }
 
@@ -395,6 +400,28 @@ impl App {
 
         // 5. The snapshot the TUI and --json render from.
         self.snap = self.build_snapshot();
+
+        // A request that left both lists — cancelled, or aged past the
+        // finished cap — clears its selection and overlay with it, so the
+        // selection never points at a row the pane no longer shows.
+        if let Some(id) = self.view.request_selected {
+            let known = self
+                .snap
+                .status
+                .as_ref()
+                .map(|d| d.active_requests().into_iter().any(|r| r.id == id))
+                .unwrap_or(false)
+                || self
+                    .snap
+                    .log_finished
+                    .iter()
+                    .any(|r| r.request_id == Some(id))
+                || self.snap.log_open.iter().any(|r| r.request_id == Some(id));
+            if !known {
+                self.view.request_selected = None;
+                self.view.request_detail = false;
+            }
+        }
     }
 
     fn build_snapshot(&self) -> Snapshot {
@@ -480,7 +507,71 @@ impl App {
             ],
             history_tab: self.history_tab,
             focus: self.focus,
-            view: ui::ViewState::default(),
+            view: self.view.clone(),
+        }
+    }
+
+    /// The request ids the requests pane walks: active first (as /status
+    /// reports them), then finished (newest first), duplicates dropped —
+    /// a request can sit in both lists while its Done line lands.
+    fn request_ids(&self) -> Vec<i64> {
+        let mut ids: Vec<i64> = self
+            .snap
+            .status
+            .as_ref()
+            .map(|d| d.active_requests().into_iter().map(|r| r.id).collect())
+            .unwrap_or_default();
+        for id in self.snap.log_finished.iter().filter_map(|r| r.request_id) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    /// j/k (and the arrows) in the focused pane: the requests pane moves
+    /// the selection across active-then-finished rows; the events pane
+    /// scrolls the timeline. Both clamp at their ends.
+    fn move_selection(&mut self, dir: i32) {
+        match self.focus {
+            2 => {
+                let ids = self.request_ids();
+                if ids.is_empty() {
+                    return;
+                }
+                let next = match self
+                    .view
+                    .request_selected
+                    .and_then(|id| ids.iter().position(|x| *x == id))
+                {
+                    Some(i) => {
+                        let n = i as i32 + dir;
+                        if n < 0 || n as usize >= ids.len() {
+                            None
+                        } else {
+                            Some(n as usize)
+                        }
+                    }
+                    // Nothing selected yet: the first press lands on an
+                    // end nearest the direction of travel.
+                    None => {
+                        if dir > 0 {
+                            Some(0)
+                        } else {
+                            Some(ids.len() - 1)
+                        }
+                    }
+                };
+                if let Some(i) = next {
+                    self.view.request_selected = Some(ids[i]);
+                }
+            }
+            3 => {
+                let len = self.snap.log_events.len() as i32;
+                self.view.events_scroll =
+                    (self.view.events_scroll as i32 + dir).clamp(0, len) as usize;
+            }
+            _ => {}
         }
     }
 
@@ -602,8 +693,43 @@ impl App {
                                 self.focus = 2;
                                 needs_draw = true;
                             }
+                            KeyCode::Char('3') => {
+                                self.focus = 3;
+                                needs_draw = true;
+                            }
+                            KeyCode::Char('4') => {
+                                self.focus = 4;
+                                needs_draw = true;
+                            }
+                            KeyCode::Char('j') | KeyCode::Down => {
+                                self.move_selection(1);
+                                needs_draw = true;
+                            }
+                            KeyCode::Char('k') | KeyCode::Up => {
+                                self.move_selection(-1);
+                                needs_draw = true;
+                            }
+                            KeyCode::Enter if self.focus == 2 => {
+                                if self.view.request_detail {
+                                    self.view.request_detail = false;
+                                } else {
+                                    // Opening the detail with nothing
+                                    // selected lands on the newest row.
+                                    if self.view.request_selected.is_none() {
+                                        self.view.request_selected =
+                                            self.request_ids().into_iter().next();
+                                    }
+                                    if self.view.request_selected.is_some() {
+                                        self.view.request_detail = true;
+                                    }
+                                }
+                                needs_draw = true;
+                            }
                             KeyCode::Char('0') => {
                                 self.focus = 0;
+                                self.view.request_selected = None;
+                                self.view.request_detail = false;
+                                self.view.events_scroll = 0;
                                 needs_draw = true;
                             }
                             KeyCode::Char('?') => {
@@ -612,6 +738,10 @@ impl App {
                             }
                             KeyCode::Esc if self.help => {
                                 self.help = false;
+                                needs_draw = true;
+                            }
+                            KeyCode::Esc if self.view.request_detail => {
+                                self.view.request_detail = false;
                                 needs_draw = true;
                             }
                             _ => {}
