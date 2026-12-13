@@ -3095,29 +3095,38 @@ pub fn history_tab_hit(
     None
 }
 
-/// Downsample one window's samples to the chart's column count, one
-/// bucket per column: Speed/Time/Count keep the bucket MAX so spikes
-/// stay visible, Load/Hit the bucket MEAN (a fraction is averaged, not
-/// peaked). A bucket of only None is a gap. Fewer samples than columns
-/// right-aligns — newest at the right edge, empty left part — which is
-/// also what a window longer than the buffered data shows.
-fn downsample(values: &[Option<f64>], cols: usize, kind: SeriesKind) -> Vec<Option<f64>> {
+/// Map one window's samples onto the chart's columns. `span` is the
+/// window's length in samples: the time axis always covers the whole
+/// span, newest at the right edge, so the chart fills its width whether
+/// the window holds more samples than columns (bucketed: Speed/Time/Count
+/// keep the bucket MAX so spikes stay visible, Load/Hit the bucket MEAN)
+/// or fewer (each sample stretches across several columns). Samples
+/// that were never buffered — a window longer than the ring's data —
+/// are an empty left part, and a bucket of only None is a gap.
+fn downsample(
+    values: &[Option<f64>],
+    cols: usize,
+    kind: SeriesKind,
+    span: usize,
+) -> Vec<Option<f64>> {
     let n = values.len();
     if n == 0 || cols == 0 {
         return vec![None; cols];
     }
-    if n < cols {
-        let mut out = vec![None; cols - n];
-        out.extend_from_slice(values);
-        return out;
-    }
+    let span = span.max(n);
+    // Window index of the oldest buffered sample.
+    let offset = span - n;
     (0..cols)
         .map(|i| {
-            // Column i owns [i*n/cols, (i+1)*n/cols) — at least one
-            // sample per column whenever n >= cols.
-            let lo = i * n / cols;
-            let hi = (((i + 1) * n) / cols).max(lo + 1);
-            let bucket = &values[lo..hi];
+            // Column i owns window indices [lo, hi) — at least one, so a
+            // short window stretches instead of leaving holes.
+            let lo = i * span / cols;
+            let hi = (((i + 1) * span) / cols).max(lo + 1);
+            let lo = lo.max(offset);
+            if hi <= lo {
+                return None;
+            }
+            let bucket = &values[lo - offset..hi - offset];
             match kind {
                 SeriesKind::Speed | SeriesKind::Time | SeriesKind::Count => {
                     bucket.iter().filter_map(|v| *v).reduce(f64::max)
@@ -3164,7 +3173,8 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
     // bucket per column. The right edge is "now"; a window with fewer
     // samples than columns right-aligns, its empty left part "not
     // sampled yet".
-    let values = downsample(&series.values, cols, series.kind);
+    let span = (data.view.window.secs() as f64 / data.interval.max(0.001)).ceil() as usize;
+    let values = downsample(&series.values, cols, series.kind, span);
     let scale = match series.kind {
         SeriesKind::Load | SeriesKind::Hit => Some((0.0, 1.0)),
         // Speed autoscales to the window's own range: a steady decode
@@ -4570,29 +4580,30 @@ mod tests {
         // Six samples, three columns: buckets of two.
         let speed = vec![Some(1.0), Some(5.0), Some(2.0), None, Some(3.0), Some(4.0)];
         assert_eq!(
-            downsample(&speed, 3, SeriesKind::Speed),
+            downsample(&speed, 3, SeriesKind::Speed, 6),
             vec![Some(5.0), Some(2.0), Some(4.0)],
             "speed keeps the bucket max"
         );
         let load = vec![Some(1.0), Some(3.0), Some(2.0), None, Some(4.0), Some(6.0)];
         assert_eq!(
-            downsample(&load, 3, SeriesKind::Load),
+            downsample(&load, 3, SeriesKind::Load, 6),
             vec![Some(2.0), Some(2.0), Some(5.0)],
             "load keeps the bucket mean"
         );
         // An all-None bucket is a gap — and a Time bucket still maxes.
         let gappy = vec![None, None, Some(1.0), Some(2.0), None, None];
         assert_eq!(
-            downsample(&gappy, 3, SeriesKind::Time),
+            downsample(&gappy, 3, SeriesKind::Time, 6),
             vec![None, Some(2.0), None]
         );
-        // Fewer samples than columns: right-aligned.
+        // A window longer than the buffered data: the data sits at the
+        // right edge, the unsampled part stays empty.
         assert_eq!(
-            downsample(&[Some(7.0), Some(8.0)], 5, SeriesKind::Hit),
+            downsample(&[Some(7.0), Some(8.0)], 5, SeriesKind::Hit, 5),
             vec![None, None, None, Some(7.0), Some(8.0)]
         );
         // Empty input: all gap.
-        assert_eq!(downsample(&[], 3, SeriesKind::Speed), vec![None; 3]);
+        assert_eq!(downsample(&[], 3, SeriesKind::Speed, 3), vec![None; 3]);
     }
 
     /// The zoom window steps 2m → 10m → 1h → 6h with matching labels
