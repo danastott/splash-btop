@@ -78,6 +78,18 @@ pub struct UiData<'a> {
     pub history: Vec<SeriesView>,
     pub history_tab: usize,
     pub focus: u8,
+    #[allow(dead_code)] // read as the view-state features land
+    pub view: ViewState,
+}
+
+/// Transient interactive view state (selection, pause, zoom, ...). `Default`
+/// is "live, nothing selected"; each feature appends its fields in its own
+/// section so test literals can say `view: ViewState::default()`.
+#[derive(Debug, Default, Clone)]
+pub struct ViewState {
+    // --- panes, request selection (phase 1) ---
+
+    // --- pause, history window (phase 5) ---
 }
 
 /// One sparkline series in the HISTORY panel.
@@ -2400,6 +2412,7 @@ mod tests {
             ],
             history_tab: 1,
             focus: 0,
+            view: ViewState::default(),
         };
         term.draw(|frame| render_history(frame, &data, frame.area()))
             .unwrap();
@@ -2463,6 +2476,7 @@ mod tests {
             ],
             history_tab: 0,
             focus: 0,
+            view: ViewState::default(),
         };
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
         term.draw(|frame| render(frame, &data)).unwrap();
@@ -2558,6 +2572,7 @@ mod tests {
             history: vec![],
             history_tab: 0,
             focus: 0,
+            view: ViewState::default(),
         };
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(147, 14)).unwrap();
         term.draw(|frame| render_metrics_grid(frame, &data, frame.area()))
@@ -2770,6 +2785,7 @@ mod tests {
             ],
             history_tab: 0,
             focus: 0,
+            view: ViewState::default(),
         };
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(28, 5)).unwrap();
         term.draw(|frame| render_live_charts(frame, &data, frame.area()))
@@ -2827,6 +2843,7 @@ mod tests {
             ],
             history_tab: 0,
             focus: 0,
+            view: ViewState::default(),
         };
         term.draw(|frame| render_system(frame, &data, frame.area()))
             .unwrap();
@@ -2880,6 +2897,7 @@ mod tests {
             history: vec![],
             history_tab: 0,
             focus: 0,
+            view: ViewState::default(),
         };
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 12)).unwrap();
         term.draw(|frame| render_server(frame, &data, frame.area()))
@@ -2932,6 +2950,7 @@ mod tests {
             history: vec![],
             history_tab: 0,
             focus: 0,
+            view: ViewState::default(),
         };
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(75, 8)).unwrap();
         term.draw(|frame| render_server(frame, &data, frame.area()))
@@ -2984,6 +3003,7 @@ mod tests {
             history: vec![],
             history_tab: 0,
             focus: 0,
+            view: ViewState::default(),
         };
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 6)).unwrap();
         term.draw(|frame| render_cache(frame, &data, frame.area()))
@@ -3029,6 +3049,7 @@ mod tests {
             history: vec![],
             history_tab: 0,
             focus: 0,
+            view: ViewState::default(),
         };
         let rows = scheduler_lines(&data, &doc, 9, 60);
         let lines: Vec<Line> = rows.into_iter().map(Line::from).collect();
@@ -3081,6 +3102,7 @@ mod tests {
             history: vec![],
             history_tab: 0,
             focus: 0,
+            view: ViewState::default(),
         };
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(104, 4)).unwrap();
         term.draw(|frame| {
@@ -3138,6 +3160,7 @@ mod tests {
             history,
             history_tab: 0,
             focus: 0,
+            view: ViewState::default(),
         };
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 6)).unwrap();
         term.draw(|frame| render_history(frame, &data, frame.area()))
@@ -3187,6 +3210,7 @@ mod tests {
             history: build(SeriesKind::Speed, 100.0, 200.0),
             history_tab: 0,
             focus: 0,
+            view: ViewState::default(),
         };
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(130, 6)).unwrap();
         term.draw(|frame| render_history(frame, &data, frame.area()))
@@ -3209,6 +3233,7 @@ mod tests {
             history: build(SeriesKind::Load, 0.5, 0.75),
             history_tab: 0,
             focus: 0,
+            view: ViewState::default(),
         };
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(130, 6)).unwrap();
         term.draw(|frame| render_history(frame, &data, frame.area()))
@@ -3268,6 +3293,7 @@ mod tests {
             ],
             history_tab: 0,
             focus: 0,
+            view: ViewState::default(),
         };
         // 90 chart columns < 200 buffered samples: the chart plots the
         // newest 90 — values 120..=298 — over 90 × 0.5s = 45s.
@@ -3357,6 +3383,7 @@ mod tests {
             history,
             history_tab: 0,
             focus: 0,
+            view: ViewState::default(),
         };
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 6)).unwrap();
         term.draw(|frame| render_history(frame, &data, frame.area()))
@@ -3411,6 +3438,7 @@ mod tests {
             history: vec![],
             history_tab: 0,
             focus,
+            view: ViewState::default(),
         }
     }
 
@@ -3447,6 +3475,7 @@ mod tests {
             history,
             history_tab: sel,
             focus: 0,
+            view: ViewState::default(),
         };
         for (w, h) in [(130u16, 40u16), (80, 24)] {
             let (rect, buffer) = capture_at(w, h, &data);
@@ -3553,6 +3582,7 @@ mod tests {
                 history: vec![],
                 history_tab: 0,
                 focus: 0,
+                view: ViewState::default(),
             };
             let mut term =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 2)).unwrap();
@@ -3609,6 +3639,7 @@ mod tests {
             history: vec![],
             history_tab: 0,
             focus: 0,
+            view: ViewState::default(),
         };
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         term.draw(|frame| render(frame, &data)).unwrap();
@@ -3650,6 +3681,7 @@ mod tests {
             history: vec![],
             history_tab: 0,
             focus: 0,
+            view: ViewState::default(),
         };
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 6)).unwrap();
         term.draw(|frame| render_requests(frame, &data, frame.area()))

@@ -480,6 +480,7 @@ impl App {
             ],
             history_tab: self.history_tab,
             focus: self.focus,
+            view: ui::ViewState::default(),
         }
     }
 
