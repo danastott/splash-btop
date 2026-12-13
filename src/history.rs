@@ -23,6 +23,12 @@ pub struct Sample {
     pub itl_ms: Option<f64>,
     pub queue: Option<f64>,
     pub mem_frac: Option<f64>,
+    /// Completed requests per second — the lifetime counter's rate.
+    pub req_rate: Option<f64>,
+    /// SSD writes in megabytes per second.
+    pub ssd_write_mbs: Option<f64>,
+    /// KV pages in use as a fraction of those allocated.
+    pub kv_frac: Option<f64>,
 }
 
 /// The ring's hard cap: six hours at a 0.1 s interval would be 216k
@@ -128,7 +134,7 @@ struct File {
 }
 
 /// The series names in [Sample] field order — the file's keys.
-const FIELD_NAMES: [&str; 10] = [
+const FIELD_NAMES: [&str; 13] = [
     "decode_tps",
     "prefill_tps",
     "cache_hit",
@@ -139,10 +145,13 @@ const FIELD_NAMES: [&str; 10] = [
     "itl_ms",
     "queue",
     "mem_frac",
+    "req_rate",
+    "ssd_write_mbs",
+    "kv_frac",
 ];
 
 /// The [Sample] accessor for each name in [FIELD_NAMES].
-const FIELD_GETTERS: [fn(&Sample) -> Option<f64>; 10] = [
+const FIELD_GETTERS: [fn(&Sample) -> Option<f64>; 13] = [
     |s| s.decode_tps,
     |s| s.prefill_tps,
     |s| s.cache_hit,
@@ -153,6 +162,9 @@ const FIELD_GETTERS: [fn(&Sample) -> Option<f64>; 10] = [
     |s| s.itl_ms,
     |s| s.queue,
     |s| s.mem_frac,
+    |s| s.req_rate,
+    |s| s.ssd_write_mbs,
+    |s| s.kv_frac,
 ];
 
 pub fn path() -> Option<PathBuf> {
@@ -232,6 +244,9 @@ fn load_at(path: &Path, interval: f64, now: chrono::DateTime<chrono::Utc>) -> Lo
             itl_ms: col(i, 7),
             queue: col(i, 8),
             mem_frac: col(i, 9),
+            req_rate: col(i, 10),
+            ssd_write_mbs: col(i, 11),
+            kv_frac: col(i, 12),
         })
         .collect();
     Loaded { gap, samples }
@@ -417,6 +432,66 @@ mod tests {
         let loaded = load_from(&path, 1.0);
         let v = loaded.samples[0].decode_tps.unwrap();
         assert!((v - 1.24).abs() < 1e-4, "rounded to 1.24, got {v}");
+    }
+
+    /// A file written by the ten-series release still loads: the three
+    /// series added since read as None everywhere, and the saved ones
+    /// keep their values — persistence stays by name across versions.
+    #[test]
+    fn test_persistence_old_ten_series_file_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.json");
+        let mut series = BTreeMap::new();
+        for (name, vals) in [
+            ("decode_tps", vec![Some(10.5), Some(11.5)]),
+            ("prefill_tps", vec![Some(100.0), None]),
+            ("cache_hit", vec![Some(0.9), Some(0.8)]),
+            ("gpu", vec![Some(0.5), Some(0.6)]),
+            ("cpu", vec![Some(0.2), Some(0.3)]),
+            ("ram", vec![Some(0.7), Some(0.75)]),
+            ("ttft_ms", vec![Some(120.0), Some(130.0)]),
+            ("itl_ms", vec![Some(8.0), Some(9.0)]),
+            ("queue", vec![Some(1.0), Some(2.0)]),
+            ("mem_frac", vec![Some(0.6), Some(0.65)]),
+        ] {
+            series.insert(name.to_string(), vals);
+        }
+        let file = File {
+            version: VERSION,
+            interval: 1.0,
+            saved_at: chrono::Utc::now().to_rfc3339(),
+            series,
+        };
+        std::fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
+        let loaded = load_from(&path, 1.0);
+        assert_eq!(loaded.samples.len(), 2);
+        assert_eq!(loaded.samples[0].decode_tps, Some(10.5));
+        assert_eq!(loaded.samples[1].ttft_ms, Some(130.0));
+        assert_eq!(loaded.samples[0].req_rate, None, "series added since");
+        assert_eq!(loaded.samples[0].ssd_write_mbs, None);
+        assert_eq!(loaded.samples[0].kv_frac, None);
+        // And the new series round-trip: saving the loaded ring keeps
+        // their names in the file beside the old ones.
+        let mut h = History::new(4);
+        for s in &loaded.samples {
+            h.push(*s);
+        }
+        h.push(Sample {
+            req_rate: Some(1.5),
+            ssd_write_mbs: Some(2.25),
+            kv_frac: Some(0.25),
+            ..Default::default()
+        });
+        save_to(&h, 1.0, &path);
+        let text = std::fs::read_to_string(&path).unwrap();
+        for name in ["req_rate", "ssd_write_mbs", "kv_frac"] {
+            assert!(text.contains(name), "{name} missing: {text}");
+        }
+        let loaded = load_from(&path, 1.0);
+        let last = loaded.samples.last().copied().unwrap();
+        assert_eq!(last.req_rate, Some(1.5));
+        assert_eq!(last.ssd_write_mbs, Some(2.25));
+        assert_eq!(last.kv_frac, Some(0.25));
     }
 
     /// Schema tolerance: an unknown series key is ignored, a missing

@@ -8,7 +8,9 @@ use serde_json::{json, Map, Value};
 use crate::alerts::Alert;
 use crate::client::ModelInfo;
 use crate::harness::HarnessConfigState;
+use crate::histogram::LatencyRow;
 use crate::logtail::{LogEvent, LogRequest};
+use crate::rates::Rates;
 use crate::status::StatusDoc;
 use crate::sysmon::Usage;
 
@@ -36,6 +38,13 @@ pub struct Snapshot {
     /// Active alerts from the latest evaluate(); the TUI and --json read
     /// them from the snapshot.
     pub alerts: Vec<Alert>,
+    /// Per-second rates of the lifetime counters. Filled in right
+    /// after the snapshot is built (like alerts), by the tick that
+    /// observed the counters.
+    pub rates: Rates,
+    /// The LATENCY pane's rows: one per histogram /status carries, with
+    /// the windowed figures computed from the run's rings.
+    pub latency: Vec<LatencyRow>,
 }
 
 fn log_request_json(r: &LogRequest) -> Value {
@@ -158,6 +167,35 @@ impl Snapshot {
             }
         }
 
+        // The rates: only the figures that exist — a single snapshot
+        // has none (a rate differences two observations), and a
+        // restart or a missing counter reads absent rather than zero.
+        let mut rates = Map::new();
+        if let Some(v) = self.rates.requests_per_second {
+            rates.insert("requests_per_second".into(), json!(v));
+        }
+        if let Some(v) = self.rates.error_rate {
+            rates.insert("error_rate".into(), json!(v));
+        }
+        if let Some(v) = self.rates.output_tps {
+            rates.insert("output_tps".into(), json!(v));
+        }
+        if let Some(v) = self.rates.prompt_tps {
+            rates.insert("prompt_tps".into(), json!(v));
+        }
+        if let Some(v) = self.rates.ssd_write_mbs {
+            rates.insert("ssd_write_mbs".into(), json!(v));
+        }
+        if let Some(v) = self.rates.ssd_read_mbs {
+            rates.insert("ssd_read_mbs".into(), json!(v));
+        }
+        if let Some(v) = self.rates.weights_read_mbs {
+            rates.insert("weights_read_mbs".into(), json!(v));
+        }
+        if let Some(v) = self.rates.cache_reuse_tps {
+            rates.insert("cache_reuse_tps".into(), json!(v));
+        }
+
         json!({
             "tool": "splash-btop",
             "version": version,
@@ -200,6 +238,7 @@ impl Snapshot {
                 "clock": e.clock,
             })).collect()),
             "system": Value::Object(system),
+            "rates": Value::Object(rates),
             "alerts": Value::Array(self.alerts.iter().map(|a| json!({
                 "id": a.id,
                 "severity": a.severity.as_str(),
@@ -258,6 +297,27 @@ mod tests {
             v["server"]["status"]["strict_thinking"]["thinking_open_at_length"],
             1
         );
+    }
+
+    /// --json always carries the rates object — empty when no rate has
+    /// a value yet (a single snapshot differences nothing), and shaped
+    /// by name when it does.
+    #[test]
+    fn test_snapshot_json_rates() {
+        let v = Snapshot::default().to_json("0.1.5");
+        assert_eq!(v["rates"], Value::Object(Map::new()));
+        let snap = Snapshot {
+            rates: Rates {
+                requests_per_second: Some(2.5),
+                ssd_write_mbs: Some(1.25),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let v = snap.to_json("0.1.5");
+        assert_eq!(v["rates"]["requests_per_second"], 2.5);
+        assert_eq!(v["rates"]["ssd_write_mbs"], 1.25);
+        assert!(v["rates"].get("error_rate").is_none(), "absent, not null");
     }
 
     /// --json always carries the alerts array — empty when nothing is

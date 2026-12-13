@@ -10,10 +10,12 @@ mod config;
 mod discovery;
 mod formatters;
 mod harness;
+mod histogram;
 mod history;
 mod http;
 mod logtail;
 mod procutil;
+mod rates;
 mod snapshot;
 mod status;
 mod sysmon;
@@ -87,8 +89,9 @@ options:
   --version          print the version
 
 keys:
-  q quit · r refresh · t theme · Tab graph · 1/2/3/4 focus · j/k move ·
-  Enter details · 0 back · space pause · +/- zoom history · ? help
+  q quit · r refresh · t theme · Tab graph · o overlay · 1-4/6 focus ·
+  j/k move · Enter details · 0 back · space pause · +/- zoom history ·
+  ? help
 
 discovery order: --port (forces it), $SPLASH_PORT, splash's
 serve-<port>.json records, running splash server processes, then common
@@ -199,6 +202,16 @@ struct App {
     alert_state: AlertState,
     /// Ids raised by the latest tick's evaluate — the bell's trigger.
     alerts_raised: Vec<&'static str>,
+    /// Per-second rates of the lifetime counters: the previous tick's
+    /// counters live here; the elapsed seconds are passed in, never
+    /// read from a clock.
+    rate_tracker: rates::RateTracker,
+    /// When the rate tracker last observed counters — the elapsed
+    /// seconds the next observation divides by.
+    last_rates: Option<Instant>,
+    /// The latency histograms' windowed rings, one per histogram the
+    /// server reports.
+    latency: histogram::LatencyWindows,
     today_done: u64,
     today_output: u64,
     help: bool,
@@ -273,6 +286,9 @@ impl App {
             snap: Snapshot::default(),
             alert_state: AlertState::new(),
             alerts_raised: Vec::new(),
+            rate_tracker: rates::RateTracker::new(),
+            last_rates: None,
+            latency: histogram::LatencyWindows::new(),
             today_done: 0,
             today_output: 0,
             help: false,
@@ -407,6 +423,18 @@ impl App {
         } else {
             self.server.as_ref().map(|s| &s.doc)
         };
+        // Per-second rates: the real seconds since the previous
+        // observation, passed in — the tracker never reads a clock. A
+        // failing fetch carries no fresh counters: the rates read
+        // absent and the tracker keeps its baseline for recovery.
+        let elapsed = self.last_rates.map(|t| t.elapsed().as_secs_f64());
+        self.last_rates = Some(Instant::now());
+        let rates = self.rate_tracker.update(doc, elapsed);
+        // The latency rings record this tick's histograms; the pane's
+        // rows difference each against its own window — about 60 s of
+        // ticks at this run's interval.
+        self.latency
+            .record(doc, (60.0 / self.interval).ceil() as usize);
         let decoding_now = doc.and_then(|d| d.decoding()).unwrap_or(0) > 0;
         let prefilling_now = doc.and_then(|d| d.prefilling()).unwrap_or(0) > 0;
         self.history.push(Sample {
@@ -439,10 +467,26 @@ impl App {
                     None
                 }
             }),
+            req_rate: rates.requests_per_second,
+            ssd_write_mbs: rates.ssd_write_mbs,
+            kv_frac: doc.and_then(|d| {
+                let active = d.kv_pages_active()?;
+                let allocated = d.kv_pages_allocated()?;
+                if allocated > 0 {
+                    Some((active as f64 / allocated as f64).clamp(0.0, 1.0))
+                } else {
+                    None
+                }
+            }),
         });
 
         // 5. The snapshot the TUI and --json render from.
         self.snap = self.build_snapshot();
+        // Rates and latency rows ride in the snapshot itself, filled
+        // here the way alerts are filled below — build_snapshot leaves
+        // them empty.
+        self.snap.rates = rates;
+        self.snap.latency = self.latency.rows(doc);
 
         // A request that left both lists — cancelled, or aged past the
         // finished cap — clears its selection and overlay with it, so the
@@ -500,9 +544,12 @@ impl App {
             log_open: self.logtail.open(),
             log_events: self.logtail.events().to_vec(),
             usage: self.usage,
-            // tick() fills this right after building the snapshot, via
-            // the alert engine's evaluate().
+            // tick() fills these right after building the snapshot:
+            // alerts via the alert engine's evaluate(), rates and
+            // latency rows from the tick's own observations.
             alerts: Vec::new(),
+            rates: rates::Rates::default(),
+            latency: Vec::new(),
         }
     }
 
@@ -564,6 +611,21 @@ impl App {
                 kind: SeriesKind::Load,
                 values: history.values_tail(|s| s.mem_frac, n),
             },
+            SeriesView {
+                label: ui::HISTORY_LABELS[10],
+                kind: SeriesKind::Count,
+                values: history.values_tail(|s| s.req_rate, n),
+            },
+            SeriesView {
+                label: ui::HISTORY_LABELS[11],
+                kind: SeriesKind::Count,
+                values: history.values_tail(|s| s.ssd_write_mbs, n),
+            },
+            SeriesView {
+                label: ui::HISTORY_LABELS[12],
+                kind: SeriesKind::Load,
+                values: history.values_tail(|s| s.kv_frac, n),
+            },
         ]
     }
 
@@ -576,9 +638,12 @@ impl App {
             self.resume();
         } else {
             let mut snap = self.build_snapshot();
-            // build_snapshot() leaves alerts for tick() to fill; carry the
-            // live ones over so the badge does not vanish while frozen.
+            // build_snapshot() leaves alerts, rates and latency rows for
+            // tick() to fill; carry the live ones over so the badge and
+            // the figures do not vanish while frozen.
             snap.alerts = self.snap.alerts.clone();
+            snap.rates = self.snap.rates;
+            snap.latency = self.snap.latency.clone();
             let history = self.history_series();
             self.view.paused = true;
             self.frozen = Some(Frozen { snap, history });
@@ -787,8 +852,25 @@ impl App {
                                 config::save(&self.config);
                                 needs_draw = true;
                             }
+                            KeyCode::Char('o') => {
+                                // Cycle the chart overlay: off → GPU →
+                                // MEM → DECODE → RAM → off. The stored
+                                // value is a series index; the cycle
+                                // names the series, so a reorder of the
+                                // tabs cannot strand it.
+                                const CYCLE: [&str; 4] = ["GPU", "MEM", "DECODE", "RAM"];
+                                let next = match self.view.overlay {
+                                    None => Some(0),
+                                    Some(i) if i + 1 < CYCLE.len() => Some(i + 1),
+                                    _ => None,
+                                };
+                                self.view.overlay = next.and_then(|i| {
+                                    ui::HISTORY_LABELS.iter().position(|l| *l == CYCLE[i])
+                                });
+                                needs_draw = true;
+                            }
                             KeyCode::Tab => {
-                                // Ten series, see ui_data's history vec.
+                                // Thirteen series, see ui_data's history vec.
                                 self.history_tab = (self.history_tab + 1) % ui::HISTORY_SERIES;
                                 needs_draw = true;
                             }
@@ -811,6 +893,10 @@ impl App {
                             }
                             KeyCode::Char('4') => {
                                 self.focus = 4;
+                                needs_draw = true;
+                            }
+                            KeyCode::Char('6') => {
+                                self.focus = 6;
                                 needs_draw = true;
                             }
                             KeyCode::Char('j') | KeyCode::Down => {
@@ -1024,6 +1110,8 @@ mod tests {
             &labels[..6],
             ["DECODE", "PREFILL", "GPU", "CPU", "RAM", "CACHE"]
         );
+        // The rate, disk and KV tabs follow MEM.
+        assert_eq!(&labels[10..], ["REQ/s", "SSD W", "KV"]);
         // The tab strip cycles modulo ui::HISTORY_SERIES: a series vec of
         // a different length would make tabs unreachable or mislabelled.
         assert_eq!(data.history.len(), ui::HISTORY_SERIES);
