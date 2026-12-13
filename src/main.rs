@@ -86,6 +86,7 @@ options:
 
 keys:
   q quit · r refresh · t theme · Tab graph · 1/2/0 focus · ? help
+  space pause the display · +/- zoom the history window
 
 discovery order: --port (forces it), $SPLASH_PORT, splash's
 serve-<port>.json records, running splash server processes, then common
@@ -153,6 +154,16 @@ fn sanitize_interval(v: Option<f64>) -> f64 {
         .unwrap_or(1.0)
 }
 
+/// The display view captured when `space` paused: the snapshot and the
+/// chart series as they were. Polling and recording continue
+/// underneath, so the ring keeps moving and may roll past the capture;
+/// resuming drops it and jumps to live. The capture is a one-time copy
+/// — the live `snap` and ring stay the recording path.
+struct Frozen {
+    snap: Snapshot,
+    history: Vec<SeriesView>,
+}
+
 struct App {
     opts: Options,
     config: config::AppConfig,
@@ -185,6 +196,12 @@ struct App {
     today_output: u64,
     help: bool,
     tick_count: u64,
+    /// Interactive view state: pause and the chart's zoom window.
+    view: ui::ViewState,
+    /// The display captured at the pause — see [Frozen].
+    frozen: Option<Frozen>,
+    /// When the history ring was last persisted (60 s cadence).
+    last_save: Instant,
 }
 
 impl App {
@@ -216,6 +233,11 @@ impl App {
             None
         };
 
+        // The ring holds six hours at this interval (capped), so the
+        // chart's zoom windows have something to show; [Self::seed_history]
+        // fills it from the persisted file once the run starts.
+        let history = History::new(history::ring_capacity(interval));
+
         App {
             opts,
             config,
@@ -225,7 +247,7 @@ impl App {
             forced_port,
             preferred_port,
             sysmon: SysMon::new(),
-            history: History::new(120),
+            history,
             history_tab: 0,
             focus: 0,
             logtail,
@@ -244,6 +266,21 @@ impl App {
             today_output: 0,
             help: false,
             tick_count: 0,
+            view: ui::ViewState::default(),
+            frozen: None,
+            last_save: Instant::now(),
+        }
+    }
+
+    /// Seed the ring from the persisted file, best-effort like the
+    /// saves: a restart resumes the chart instead of starting empty.
+    /// The elapsed time since the save goes in as an honest None gap;
+    /// a missing, corrupt or interval-mismatched file seeds nothing.
+    fn seed_history(&mut self) {
+        let loaded = history::load(self.interval);
+        self.history.pad(loaded.gap);
+        for sample in loaded.samples {
+            self.history.push(sample);
         }
     }
 
@@ -418,69 +455,105 @@ impl App {
         }
     }
 
+    /// The chart series for the current zoom window: the newest
+    /// `window / interval` samples of the ring, one values vec per
+    /// series, in tab order. Pausing captures this; resuming rebuilds
+    /// it live.
+    fn history_series(&self) -> Vec<SeriesView> {
+        let n = (self.view.window.secs() as f64 / self.interval).ceil() as usize;
+        let history = &self.history;
+        vec![
+            SeriesView {
+                label: ui::HISTORY_LABELS[0],
+                kind: SeriesKind::Speed,
+                values: history.values_tail(|s| s.decode_tps, n),
+            },
+            SeriesView {
+                label: ui::HISTORY_LABELS[1],
+                kind: SeriesKind::Speed,
+                values: history.values_tail(|s| s.prefill_tps, n),
+            },
+            SeriesView {
+                label: ui::HISTORY_LABELS[2],
+                kind: SeriesKind::Load,
+                values: history.values_tail(|s| s.gpu, n),
+            },
+            SeriesView {
+                label: ui::HISTORY_LABELS[3],
+                kind: SeriesKind::Load,
+                values: history.values_tail(|s| s.cpu, n),
+            },
+            SeriesView {
+                label: ui::HISTORY_LABELS[4],
+                kind: SeriesKind::Load,
+                values: history.values_tail(|s| s.ram, n),
+            },
+            SeriesView {
+                label: ui::HISTORY_LABELS[5],
+                kind: SeriesKind::Hit,
+                values: history.values_tail(|s| s.cache_hit, n),
+            },
+            SeriesView {
+                label: ui::HISTORY_LABELS[6],
+                kind: SeriesKind::Time,
+                values: history.values_tail(|s| s.ttft_ms, n),
+            },
+            SeriesView {
+                label: ui::HISTORY_LABELS[7],
+                kind: SeriesKind::Time,
+                values: history.values_tail(|s| s.itl_ms, n),
+            },
+            SeriesView {
+                label: ui::HISTORY_LABELS[8],
+                kind: SeriesKind::Count,
+                values: history.values_tail(|s| s.queue, n),
+            },
+            SeriesView {
+                label: ui::HISTORY_LABELS[9],
+                kind: SeriesKind::Load,
+                values: history.values_tail(|s| s.mem_frac, n),
+            },
+        ]
+    }
+
+    /// `space`: freeze or resume the display. Pausing captures the
+    /// snapshot and the chart series — a one-time copy; polling and
+    /// recording continue underneath. Resuming drops the capture and
+    /// jumps to live.
+    fn toggle_pause(&mut self) {
+        if self.frozen.is_some() {
+            self.resume();
+        } else {
+            let snap = self.build_snapshot();
+            let history = self.history_series();
+            self.view.paused = true;
+            self.frozen = Some(Frozen { snap, history });
+        }
+    }
+
+    fn resume(&mut self) {
+        self.view.paused = false;
+        self.frozen = None;
+    }
+
     fn ui_data(&self) -> UiData<'_> {
+        // Paused: render the capture — the display stops changing while
+        // the live snapshot and the ring keep recording underneath.
+        let frozen = self.frozen.as_ref();
         UiData {
-            snap: &self.snap,
+            snap: frozen.map(|f| &f.snap).unwrap_or(&self.snap),
             theme: self.theme,
             color: self.color,
             interval: self.interval,
             help: self.help,
             attempts: &self.last_attempts,
-            history: vec![
-                SeriesView {
-                    label: ui::HISTORY_LABELS[0],
-                    kind: SeriesKind::Speed,
-                    values: self.history.values(|s| s.decode_tps),
-                },
-                SeriesView {
-                    label: ui::HISTORY_LABELS[1],
-                    kind: SeriesKind::Speed,
-                    values: self.history.values(|s| s.prefill_tps),
-                },
-                SeriesView {
-                    label: ui::HISTORY_LABELS[2],
-                    kind: SeriesKind::Load,
-                    values: self.history.values(|s| s.gpu),
-                },
-                SeriesView {
-                    label: ui::HISTORY_LABELS[3],
-                    kind: SeriesKind::Load,
-                    values: self.history.values(|s| s.cpu),
-                },
-                SeriesView {
-                    label: ui::HISTORY_LABELS[4],
-                    kind: SeriesKind::Load,
-                    values: self.history.values(|s| s.ram),
-                },
-                SeriesView {
-                    label: ui::HISTORY_LABELS[5],
-                    kind: SeriesKind::Hit,
-                    values: self.history.values(|s| s.cache_hit),
-                },
-                SeriesView {
-                    label: ui::HISTORY_LABELS[6],
-                    kind: SeriesKind::Time,
-                    values: self.history.values(|s| s.ttft_ms),
-                },
-                SeriesView {
-                    label: ui::HISTORY_LABELS[7],
-                    kind: SeriesKind::Time,
-                    values: self.history.values(|s| s.itl_ms),
-                },
-                SeriesView {
-                    label: ui::HISTORY_LABELS[8],
-                    kind: SeriesKind::Count,
-                    values: self.history.values(|s| s.queue),
-                },
-                SeriesView {
-                    label: ui::HISTORY_LABELS[9],
-                    kind: SeriesKind::Load,
-                    values: self.history.values(|s| s.mem_frac),
-                },
-            ],
+            history: match frozen {
+                Some(f) => f.history.clone(),
+                None => self.history_series(),
+            },
             history_tab: self.history_tab,
             focus: self.focus,
-            view: ui::ViewState::default(),
+            view: self.view.clone(),
         }
     }
 
@@ -510,10 +583,18 @@ impl App {
             return self.print_once();
         }
 
-        // Live TUI.
+        // Live TUI. Seed the ring from the persisted file before the
+        // first tick: the saved samples land oldest-first behind an
+        // honest gap, and this run's samples newest. --once/--json
+        // skip both the seed and the save — they are unaffected.
+        self.seed_history();
         term::setup()?;
         install_signal_handlers();
         let result = self.event_loop();
+        // The final save on every TUI exit path — q, Ctrl-C, and the
+        // SIGTERM/SIGINT flag through QUIT — best-effort like the
+        // periodic one.
+        history::save(&self.history, self.interval);
         term::teardown();
         result
     }
@@ -574,6 +655,9 @@ impl App {
                                 return Ok(());
                             }
                             KeyCode::Char('r') => {
+                                // Refresh — and resume: r jumps a paused
+                                // display back to live like space does.
+                                self.resume();
                                 last_tick = Instant::now();
                                 self.tick();
                                 needs_draw = true;
@@ -604,6 +688,21 @@ impl App {
                             }
                             KeyCode::Char('0') => {
                                 self.focus = 0;
+                                needs_draw = true;
+                            }
+                            KeyCode::Char(' ') => {
+                                self.toggle_pause();
+                                needs_draw = true;
+                            }
+                            // Zoom steps the chart window. While paused
+                            // the display is the frozen capture, so the
+                            // keys wait: the window applies on resume.
+                            KeyCode::Char('+') | KeyCode::Char('=') if self.frozen.is_none() => {
+                                self.view.window = self.view.window.zoom_in();
+                                needs_draw = true;
+                            }
+                            KeyCode::Char('-') | KeyCode::Char('_') if self.frozen.is_none() => {
+                                self.view.window = self.view.window.zoom_out();
                                 needs_draw = true;
                             }
                             KeyCode::Char('?') => {
@@ -653,7 +752,19 @@ impl App {
             if Instant::now() - last_tick >= Duration::from_secs_f64(self.interval) {
                 last_tick = Instant::now();
                 self.tick();
-                needs_draw = true;
+                // Paused: the ring records underneath, but the display
+                // is the frozen capture — nothing on screen changed, so
+                // skip the redraw (and the "updated … ago" tick with
+                // it).
+                if self.frozen.is_none() {
+                    needs_draw = true;
+                }
+                // Persistence: best-effort save every 60 s of wall
+                // time; the final save rides on run()'s exit path.
+                if self.last_save.elapsed() >= Duration::from_secs(60) {
+                    self.last_save = Instant::now();
+                    history::save(&self.history, self.interval);
+                }
             }
             if needs_draw {
                 let data = self.ui_data();
@@ -757,5 +868,72 @@ mod tests {
         // The tab strip cycles modulo ui::HISTORY_SERIES: a series vec of
         // a different length would make tabs unreachable or mislabelled.
         assert_eq!(data.history.len(), ui::HISTORY_SERIES);
+    }
+
+    /// Pause freezes the display — the chart series and the snapshot
+    /// stop following the live state — while recording continues
+    /// underneath; resuming jumps back to live.
+    #[test]
+    fn test_pause_freezes_display_keeps_recording() {
+        let mut app = App::new(parse_options(vec![]).unwrap());
+        app.interval = 1.0;
+        app.history.push(Sample {
+            decode_tps: Some(111.0),
+            ..Default::default()
+        });
+        app.snap = Snapshot {
+            port: Some(8000),
+            ..Default::default()
+        };
+        app.toggle_pause();
+        assert!(app.view.paused);
+        // Recording continues while the display is frozen.
+        app.history.push(Sample {
+            decode_tps: Some(222.0),
+            ..Default::default()
+        });
+        app.snap.port = Some(9000);
+        let data = app.ui_data();
+        assert!(data.view.paused);
+        assert_eq!(
+            data.history[0].values.last(),
+            Some(&Some(111.0)),
+            "the chart froze at the pause"
+        );
+        assert_eq!(
+            data.snap.port, None,
+            "the snapshot froze: the capture predates the live change"
+        );
+        // Resume jumps to live.
+        app.toggle_pause();
+        let data = app.ui_data();
+        assert!(!data.view.paused);
+        assert_eq!(data.history[0].values.last(), Some(&Some(222.0)));
+        assert_eq!(data.snap.port, Some(9000));
+    }
+
+    /// The chart series carry the selected zoom window: the newest
+    /// `window / interval` samples of the ring, right-aligned at "now",
+    /// clamped at the data.
+    #[test]
+    fn test_window_slices_series() {
+        let mut app = App::new(parse_options(vec![]).unwrap());
+        app.interval = 1.0;
+        for i in 0..300 {
+            app.history.push(Sample {
+                decode_tps: Some(i as f64),
+                ..Default::default()
+            });
+        }
+        // Default window: two minutes at 1 s — the newest 120 samples.
+        let data = app.ui_data();
+        assert_eq!(data.history[0].values.len(), 120);
+        assert_eq!(data.history[0].values.last(), Some(&Some(299.0)));
+        // Zooming out widens the slice; a window past the data is
+        // clamped at what exists.
+        app.view.window = ui::HistoryWindow::OneHour;
+        let data = app.ui_data();
+        assert_eq!(data.history[0].values.len(), 300);
+        assert_eq!(data.history[0].values.first(), Some(&Some(0.0)));
     }
 }

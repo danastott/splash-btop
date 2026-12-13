@@ -85,6 +85,8 @@ splash-btop --no-color
 | `r` | refresh now |
 | `t` | cycle theme (saved to the config) |
 | `Tab` / `Shift-Tab` | pick which history graph the bars show |
+| `space` | pause / resume the display (recording continues underneath) |
+| `+` / `-` | zoom the history window (2m → 10m → 1h → 6h) |
 | `1` / `2` | focus the server / requests pane |
 | `0` | back to every panel |
 | `?` / `Esc` | help |
@@ -116,13 +118,21 @@ splash-btop --no-color
   PREFILL tok/s (live batch speed while the phase runs), GPU and CPU,
   RAM and cache hit rate, each column pairing two metrics, each with a
   short gauge; the speed gauges scale against the recent window peak.
-- **History** — the selected metric as a real-time bar chart over the
-  last two minutes at the default 1 s interval (the window is 120
-  samples × the refresh interval), newest sample on the right;
-  `Tab` / `Shift-Tab` tabs through DECODE, PREFILL, GPU, CPU, RAM,
-  CACHE, TTFT, ITL, QUEUE and MEM. GPU utilization is the driver's
-  PerformanceStatistics — the figure Activity Monitor's GPU history
-  uses — read without privileges.
+- **History** — the selected metric as a real-time bar chart, newest
+  sample on the right. `+` / `-` zoom the window through 2m, 10m, 1h
+  and 6h (default 2m); the chart buckets the window down to its
+  columns, keeping the max for speeds, latencies and counts (so
+  spikes stay visible) and the mean for loads and hit rates. `space`
+  freezes the display — polling and recording continue underneath,
+  and resuming jumps back to live. The ring holds six hours of
+  samples at the refresh interval (capped at 50k samples) and
+  persists to `~/.config/splash-btop/history.json`: saved every
+  60 s and on exit, reloaded on the next run behind an honest gap
+  for the elapsed time; a changed `--interval` starts the chart
+  fresh. `Tab` / `Shift-Tab` tabs through DECODE, PREFILL, GPU, CPU,
+  RAM, CACHE, TTFT, ITL, QUEUE and MEM. GPU utilization is the
+  driver's PerformanceStatistics — the figure Activity Monitor's GPU
+  history uses — read without privileges.
 
 ### Discovery
 

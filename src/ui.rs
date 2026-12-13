@@ -78,7 +78,6 @@ pub struct UiData<'a> {
     pub history: Vec<SeriesView>,
     pub history_tab: usize,
     pub focus: u8,
-    #[allow(dead_code)] // read as the view-state features land
     pub view: ViewState,
 }
 
@@ -90,6 +89,69 @@ pub struct ViewState {
     // --- panes, request selection (phase 1) ---
 
     // --- pause, history window (phase 5) ---
+    /// `space` freezes the display: the rendered snapshot, header and
+    /// chart stop changing while polling and recording continue
+    /// underneath. The footer marks it.
+    pub paused: bool,
+    /// The HISTORY chart's zoom window — `+`/`=` zooms in, `-`/`_`
+    /// out through [HistoryWindow].
+    pub window: HistoryWindow,
+}
+
+/// The HISTORY chart's zoom window: the newest `secs()` of samples the
+/// chart shows, downsampled to its columns. The default is the window
+/// the chart always showed — two minutes — and `+`/`-` step through the
+/// rest, clamped at both ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HistoryWindow {
+    /// The window the chart always showed: two minutes of samples.
+    #[default]
+    TwoMin,
+    TenMin,
+    OneHour,
+    SixHour,
+}
+
+impl HistoryWindow {
+    /// The window's length in seconds of samples.
+    pub fn secs(self) -> u64 {
+        match self {
+            HistoryWindow::TwoMin => 120,
+            HistoryWindow::TenMin => 600,
+            HistoryWindow::OneHour => 3_600,
+            HistoryWindow::SixHour => 21_600,
+        }
+    }
+
+    /// The head line's label for the window: `2m`, `10m`, `1h`, `6h`.
+    pub fn label(self) -> &'static str {
+        match self {
+            HistoryWindow::TwoMin => "2m",
+            HistoryWindow::TenMin => "10m",
+            HistoryWindow::OneHour => "1h",
+            HistoryWindow::SixHour => "6h",
+        }
+    }
+
+    /// One step toward more history; clamped at the widest window.
+    pub fn zoom_out(self) -> Self {
+        match self {
+            HistoryWindow::TwoMin => HistoryWindow::TenMin,
+            HistoryWindow::TenMin => HistoryWindow::OneHour,
+            HistoryWindow::OneHour => HistoryWindow::SixHour,
+            HistoryWindow::SixHour => HistoryWindow::SixHour,
+        }
+    }
+
+    /// One step toward less history; clamped at the narrowest window.
+    pub fn zoom_in(self) -> Self {
+        match self {
+            HistoryWindow::TwoMin => HistoryWindow::TwoMin,
+            HistoryWindow::TenMin => HistoryWindow::TwoMin,
+            HistoryWindow::OneHour => HistoryWindow::TenMin,
+            HistoryWindow::SixHour => HistoryWindow::OneHour,
+        }
+    }
 }
 
 /// One sparkline series in the HISTORY panel.
@@ -107,6 +169,9 @@ pub enum SeriesKind {
     Count,
 }
 
+/// Clone: pausing captures the chart series as they were — a one-time
+/// copy the frozen display renders from.
+#[derive(Clone)]
 pub struct SeriesView {
     pub label: &'static str,
     pub kind: SeriesKind,
@@ -411,6 +476,11 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) -> Option<Rect> {
 /// The six live gauges stacked in the dashboard's upper-left corner.
 const LIVE_SERIES: [&str; 6] = ["DECODE", "PREFILL", "GPU", "CPU", "RAM", "CACHE"];
 
+/// The live gauges scale against the newest 120 samples — the short
+/// window they always peaked against — not the chart's zoom window,
+/// which can span six hours and would flatten today's bar.
+const LIVE_PEAK_SAMPLES: usize = 120;
+
 /// The dashboard at normal terminal sizes: live gauges stacked upper
 /// left, the selected history chart filling the upper right, and the
 /// textual metrics in a grid across the bottom.
@@ -538,6 +608,8 @@ fn render_live_chart(frame: &mut Frame, data: &UiData, area: Rect, label: &str) 
     let peak = series
         .values
         .iter()
+        .rev()
+        .take(LIVE_PEAK_SAMPLES)
         .filter_map(|v| *v)
         .fold(0.0f64, f64::max);
     let fraction = match (series.kind, cur) {
@@ -2002,14 +2074,58 @@ pub fn history_tab_hit(
     None
 }
 
+/// Downsample one window's samples to the chart's column count, one
+/// bucket per column: Speed/Time/Count keep the bucket MAX so spikes
+/// stay visible, Load/Hit the bucket MEAN (a fraction is averaged, not
+/// peaked). A bucket of only None is a gap. Fewer samples than columns
+/// right-aligns — newest at the right edge, empty left part — which is
+/// also what a window longer than the buffered data shows.
+fn downsample(values: &[Option<f64>], cols: usize, kind: SeriesKind) -> Vec<Option<f64>> {
+    let n = values.len();
+    if n == 0 || cols == 0 {
+        return vec![None; cols];
+    }
+    if n < cols {
+        let mut out = vec![None; cols - n];
+        out.extend_from_slice(values);
+        return out;
+    }
+    (0..cols)
+        .map(|i| {
+            // Column i owns [i*n/cols, (i+1)*n/cols) — at least one
+            // sample per column whenever n >= cols.
+            let lo = i * n / cols;
+            let hi = (((i + 1) * n) / cols).max(lo + 1);
+            let bucket = &values[lo..hi];
+            match kind {
+                SeriesKind::Speed | SeriesKind::Time | SeriesKind::Count => {
+                    bucket.iter().filter_map(|v| *v).reduce(f64::max)
+                }
+                SeriesKind::Load | SeriesKind::Hit => {
+                    let mut sum = 0.0f64;
+                    let mut count = 0usize;
+                    for v in bucket.iter().flatten() {
+                        sum += *v;
+                        count += 1;
+                    }
+                    if count > 0 {
+                        Some(sum / count as f64)
+                    } else {
+                        None
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
 /// The HISTORY panel: the selected metric as a real-time bar chart —
 /// chunky thermometer-colored columns, newest sample on the right —
 /// with a tab strip on top; Tab / Shift-Tab — or a click on a tab —
-/// selects the series. The head
-/// line labels the chart itself: the selected metric (bracketed tab),
-/// now/peak/avg over the plotted window with units, that window's
-/// length, and the scale the bars draw against — so the bars never
-/// read color alone.
+/// selects the series, `+`/`-` zooms the window. The head line labels
+/// the chart itself: the selected metric (bracketed tab), now/peak/avg
+/// over the shown window with units, the zoom window's length, and the
+/// scale the bars draw against — so the bars never read color alone.
 fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
     let p = data.theme;
     if area.height < 2 || data.history.is_empty() {
@@ -2023,19 +2139,11 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
     // against what range.
     let bar_h = (area.height - 1) as usize;
     let cols = area.width as usize;
-    let sampled: Vec<Option<f64>> = series
-        .values
-        .iter()
-        .rev()
-        .take(cols)
-        .rev()
-        .cloned()
-        .collect();
-    // The right edge is "now": pad the left so short history hugs it.
-    // Borrowed, not moved: the head labels below describe these very
-    // samples.
-    let mut values: Vec<Option<f64>> = vec![None; cols.saturating_sub(sampled.len())];
-    values.extend_from_slice(&sampled);
+    // The selected window downsampled to the chart's columns — one
+    // bucket per column. The right edge is "now"; a window with fewer
+    // samples than columns right-aligns, its empty left part "not
+    // sampled yet".
+    let values = downsample(&series.values, cols, series.kind);
     let scale = match series.kind {
         SeriesKind::Load | SeriesKind::Hit => Some((0.0, 1.0)),
         // Speed autoscales to the window's own range: a steady decode
@@ -2071,16 +2179,9 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
         };
         head.push(Span::styled(text.clone(), style));
     }
-    // The window is the plotted one: the chart draws only the newest
-    // `cols` samples, so the duration comes from what is displayed —
-    // not the whole buffer, which would overstate the window whenever
-    // history outgrows the chart columns.
-    let win_secs = sampled.len() as f64 * data.interval;
-    let win = if win_secs >= 60.0 {
-        format!("{}m", (win_secs / 60.0) as u64)
-    } else {
-        format!("{}s", win_secs as u64)
-    };
+    // The head names the selected zoom window — the chart shows exactly
+    // this much history, bucketed down to the columns.
+    let win = data.view.window.label();
     // now stays the latest buffered sample — the rightmost bar.
     if let Some(v) = series.values.last().copied().flatten() {
         let now = match series.kind {
@@ -2089,18 +2190,18 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
             SeriesKind::Count => formatters::int(Some(v)),
             _ => formatters::percent(Some(v)),
         };
-        // peak/avg describe the plotted window too: scanning the whole
-        // buffer would report a spike that scrolled out of the chart.
-        let pk = sampled.iter().filter_map(|v| *v).fold(0.0f64, f64::max);
+        // peak/avg describe the shown window too — the very buckets the
+        // bars draw, so the head never reports what the chart hides.
+        let pk = values.iter().filter_map(|v| *v).fold(0.0f64, f64::max);
         let peak = match series.kind {
             SeriesKind::Speed => format!(" · peak {}/s", formatters::int(Some(pk))),
             SeriesKind::Time => format!(" · peak {:.1} ms", pk),
             SeriesKind::Count => format!(" · peak {}", formatters::int(Some(pk))),
             _ => String::new(),
         };
-        let count = sampled.iter().filter(|v| v.is_some()).count();
+        let count = values.iter().filter(|v| v.is_some()).count();
         let avg = if count > 0 {
-            sampled.iter().filter_map(|v| *v).sum::<f64>() / count as f64
+            values.iter().filter_map(|v| *v).sum::<f64>() / count as f64
         } else {
             0.0
         };
@@ -2196,6 +2297,8 @@ fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
             ("r", "refresh"),
             ("t", "theme"),
             ("tab", "graph"),
+            ("space", "pause"),
+            ("+/-", "zoom"),
             ("?", "help"),
         ]
     } else {
@@ -2207,6 +2310,12 @@ fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
             format!(" {action}   "),
             data.style(p.muted, false),
         ));
+    }
+    // The pause marker rides with the key hints, ahead of the
+    // droppable right-side status: a frozen display must never read as
+    // live. Warn style so it stands out from the accent the keys use.
+    if data.view.paused {
+        spans.push(Span::styled(" PAUSED ", data.style(p.warn, true)));
     }
     if data.snap.port.is_some() || data.snap.fetch_error.is_some() {
         let mut right = String::new();
@@ -2325,6 +2434,8 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
         ("r", "refresh now"),
         ("t", "cycle theme (default → dracula → light)"),
         ("Tab / ⇧Tab", "pick the history graph shown"),
+        ("space", "pause / resume (recording continues)"),
+        ("+ / -", "zoom the history window (2m → 6h)"),
         ("click", "select a history tab"),
         ("1 / 2", "focus the server / requests pane"),
         ("0", "show every panel again"),
@@ -2340,23 +2451,22 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
     for paragraph in [
         "splash-btop watches the local Splash harness: the server",
         "(/status) — throughput, scheduler, memory, cache, and the",
-        "server's own health counters. Read-only — it never changes",
-        "your server or harness configuration.",
+        "server's health counters. Read-only — it never changes your",
+        "server or harness configuration.",
         "",
-        "History tabs: DECODE/PREFILL are the live batch speed while the",
-        "phase runs (the server block shows averages);",
-        "TTFT/ITL are ms; QUEUE is depth; MEM is charged Metal memory;",
-        "newest sample sits at the right edge of the chart. The head",
-        "line labels the selected metric, its stats, the window and",
-        "the scale the bars draw against.",
+        "History tabs: DECODE/PREFILL are the live batch speed while",
+        "the phase runs; TTFT/ITL are ms; QUEUE is depth; MEM is",
+        "charged Metal memory; newest sample sits at the right edge.",
+        "+/- zooms the window (2m–6h, bucketed per column); space",
+        "freezes the display while recording continues. The head",
+        "labels the metric, its stats, the window and the scale.",
         "",
-        "Color bands (gauges, bars and the chart): load green under",
-        "60%, yellow 60–84%, red from 85%; speed green from 50 tok/s,",
-        "orange from 20, red below; hit rate green from 90%, orange",
-        "from 50%. TTFT is time to first token, ITL inter-token latency.",
+        "Color bands: load green under 60%, yellow 60–84%, red from",
+        "85%; speed green from 50 tok/s, orange from 20, red below;",
+        "hit green from 90%, orange from 50%. TTFT/ITL: latencies.",
         "",
-        "discovery: --port, $SPLASH_PORT, splash's serve-<port>.json",
-        "records, running splash server processes, then common ports.",
+        "discovery: --port, $SPLASH_PORT, serve records, processes,",
+        "common ports. History persists across restarts.",
     ] {
         lines.push(Line::from(Span::styled(
             format!("  {paragraph}"),
@@ -3221,7 +3331,7 @@ mod tests {
             head.contains("auto 100–200/s"),
             "the autoscale is labeled: {head:?}"
         );
-        assert!(head.contains("2s"), "the window is labeled: {head:?}");
+        assert!(head.contains("2m"), "the window is labeled: {head:?}");
         // Loads are fixed 0...100%: the head names the range.
         let data = UiData {
             snap: &snap,
@@ -3246,16 +3356,14 @@ mod tests {
         );
     }
 
-    /// The head's window, peak and avg describe the plotted window —
-    /// the newest `cols` samples the bars actually draw — not the whole
-    /// buffer. With more buffered samples than chart columns the old
-    /// labels overstated the duration and reported a spike that had
-    /// already scrolled out of the chart.
+    /// The head names the selected zoom window, and its stats describe
+    /// the shown window: the chart buckets the window down to its
+    /// columns, and a count series keeps per-bucket maxima — so a spike
+    /// inside the window stays visible and the scale names it.
     #[test]
-    fn test_history_head_labels_plotted_window() {
-        // 200 buffered samples, 0.5s apart: a 999 spike sits at index
-        // 10 — far outside the visible window — and the last 100 ramp
-        // 100..=298 in steps of 2.
+    fn test_history_head_labels_window() {
+        // 200 samples, 0.5s apart: a 999 spike at index 10, 50s around
+        // it, and the last 100 ramp 100..=298 in steps of 2.
         let decode = SeriesView {
             label: "DECODE",
             kind: SeriesKind::Count,
@@ -3293,31 +3401,199 @@ mod tests {
             ],
             history_tab: 0,
             focus: 0,
-            view: ViewState::default(),
+            view: view_with(false, HistoryWindow::TenMin),
         };
-        // 90 chart columns < 200 buffered samples: the chart plots the
-        // newest 90 — values 120..=298 — over 90 × 0.5s = 45s.
+        // 90 chart columns bucket the 200-sample window down to 90.
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 6)).unwrap();
         term.draw(|frame| render_history(frame, &data, frame.area()))
             .unwrap();
         let buffer = term.backend().buffer().clone();
         let head: String = (0..90).map(|x| buffer[(x, 0)].symbol()).collect();
-        // The visible window, not the whole buffer's 100s ("1m").
-        assert!(head.contains("· 45s"), "the plotted window: {head:?}");
-        assert!(!head.contains("1m"), "the buffer window leaks in: {head:?}");
-        // The visible peak/avg, not the hidden 999 spike's.
-        assert!(head.contains("peak 298"), "the visible peak: {head:?}");
+        // The head names the selected window, whatever the buffer holds.
+        assert!(head.contains("· 10m"), "the zoom window: {head:?}");
+        // The spike sits inside the window: the bucket max keeps it,
+        // and the scale names the shown range.
+        assert!(head.contains("peak 999"), "the in-window spike: {head:?}");
         assert!(
-            !head.contains("999"),
-            "the scrolled-out spike leaks in: {head:?}"
+            head.contains("auto 50–999"),
+            "the scale covers the spike: {head:?}"
         );
-        assert!(head.contains("avg 209"), "the visible avg: {head:?}");
-        // now stays the latest sample; the scale names the plotted range.
+        // now stays the latest sample.
         assert!(
             head.contains("now 298"),
             "now tracks the latest sample: {head:?}"
         );
-        assert!(head.contains("auto 120–298"), "the plotted scale: {head:?}");
+    }
+
+    /// The phase-5 ViewState for a test: the struct-update syntax keeps
+    /// call sites compiling when other phases add fields, and the allow
+    /// quiets needless_update while ViewState has exactly these two.
+    #[allow(clippy::needless_update)]
+    fn view_with(paused: bool, window: HistoryWindow) -> ViewState {
+        ViewState {
+            paused,
+            window,
+            ..ViewState::default()
+        }
+    }
+
+    /// Bucket downsampling: Speed/Time/Count keep the bucket max (a
+    /// spike survives), Load/Hit the bucket mean, an all-None bucket is
+    /// a gap, and fewer samples than columns right-align — newest at
+    /// the right edge, which is also what a window longer than the data
+    /// shows.
+    #[test]
+    fn test_downsample_buckets() {
+        // Six samples, three columns: buckets of two.
+        let speed = vec![Some(1.0), Some(5.0), Some(2.0), None, Some(3.0), Some(4.0)];
+        assert_eq!(
+            downsample(&speed, 3, SeriesKind::Speed),
+            vec![Some(5.0), Some(2.0), Some(4.0)],
+            "speed keeps the bucket max"
+        );
+        let load = vec![Some(1.0), Some(3.0), Some(2.0), None, Some(4.0), Some(6.0)];
+        assert_eq!(
+            downsample(&load, 3, SeriesKind::Load),
+            vec![Some(2.0), Some(2.0), Some(5.0)],
+            "load keeps the bucket mean"
+        );
+        // An all-None bucket is a gap — and a Time bucket still maxes.
+        let gappy = vec![None, None, Some(1.0), Some(2.0), None, None];
+        assert_eq!(
+            downsample(&gappy, 3, SeriesKind::Time),
+            vec![None, Some(2.0), None]
+        );
+        // Fewer samples than columns: right-aligned.
+        assert_eq!(
+            downsample(&[Some(7.0), Some(8.0)], 5, SeriesKind::Hit),
+            vec![None, None, None, Some(7.0), Some(8.0)]
+        );
+        // Empty input: all gap.
+        assert_eq!(downsample(&[], 3, SeriesKind::Speed), vec![None; 3]);
+    }
+
+    /// The zoom window steps 2m → 10m → 1h → 6h with matching labels
+    /// and second counts, clamped at both ends.
+    #[test]
+    fn test_history_window_cycling_bounds() {
+        assert_eq!(HistoryWindow::default(), HistoryWindow::TwoMin);
+        let mut w = HistoryWindow::TwoMin;
+        for (label, secs) in [("2m", 120u64), ("10m", 600), ("1h", 3600), ("6h", 21600)] {
+            assert_eq!(w.label(), label);
+            assert_eq!(w.secs(), secs);
+            w = w.zoom_out();
+        }
+        // Clamped at the widest window.
+        assert_eq!(w, HistoryWindow::SixHour);
+        assert_eq!(w.zoom_out(), HistoryWindow::SixHour);
+        // And back down, clamped at the narrowest.
+        while w != HistoryWindow::TwoMin {
+            w = w.zoom_in();
+        }
+        assert_eq!(w.zoom_in(), HistoryWindow::TwoMin);
+    }
+
+    /// The dashboard renders the selected zoom window's label in the
+    /// chart head, still draws bars for it, and the footer marks the
+    /// pause.
+    #[test]
+    fn test_head_shows_window_and_footer_shows_paused() {
+        let series = SeriesView {
+            label: "DECODE",
+            kind: SeriesKind::Speed,
+            values: vec![Some(50.0); 100],
+        };
+        let snap = Snapshot {
+            port: Some(8000),
+            ..Default::default()
+        };
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: vec![series],
+            history_tab: 0,
+            focus: 0,
+            view: view_with(true, HistoryWindow::TenMin),
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 48)).unwrap();
+        term.draw(|frame| render(frame, &data)).unwrap();
+        let buffer = term.backend().buffer().clone();
+        let row = |y: u16| -> String { (0..160).map(|x| buffer[(x, y)].symbol()).collect() };
+        // The chart head names the selected window.
+        let head_y = (0..48u16)
+            .find(|y| row(*y).contains("HISTORY"))
+            .expect("head line");
+        let head = row(head_y);
+        assert!(head.contains("10m"), "the window label: {head}");
+        // The chart still draws: bars sit under the head, right of the
+        // gauge column (100 right-aligned samples in the 126-wide
+        // chart column at x = 34).
+        let has_bar = (head_y + 1..head_y + 18).any(|y| row(y).chars().skip(34).any(|c| c == '█'));
+        assert!(has_bar, "the chart draws bars under the head");
+        // The footer marks the pause.
+        assert!(
+            (0..48u16).any(|y| row(y).contains("PAUSED")),
+            "the footer marks the pause"
+        );
+    }
+
+    /// The layout degrades without panicking at every size the
+    /// dashboard targets — the 160x48 and 120x30 dashboards, the
+    /// 100x24 and 80x24 fallbacks, a 20x5 sliver — with a populated,
+    /// paused history and a zoomed window behind them.
+    #[test]
+    fn test_renders_at_every_target_size() {
+        let labels = [
+            "DECODE", "PREFILL", "GPU", "CPU", "RAM", "CACHE", "TTFT", "ITL", "QUEUE", "MEM",
+        ];
+        let kinds = [
+            SeriesKind::Speed,
+            SeriesKind::Speed,
+            SeriesKind::Load,
+            SeriesKind::Load,
+            SeriesKind::Load,
+            SeriesKind::Hit,
+            SeriesKind::Time,
+            SeriesKind::Time,
+            SeriesKind::Count,
+            SeriesKind::Load,
+        ];
+        // A ten-minute window at 1 s: 600 samples downsample onto
+        // whatever column count each size's chart gets.
+        let history: Vec<SeriesView> = labels
+            .iter()
+            .zip(kinds)
+            .map(|(label, kind)| SeriesView {
+                label,
+                kind,
+                values: (0..600).map(|t| Some((t % 100) as f64)).collect(),
+            })
+            .collect();
+        let snap = Snapshot {
+            port: Some(8000),
+            ..Default::default()
+        };
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history,
+            history_tab: 0,
+            focus: 0,
+            view: view_with(true, HistoryWindow::TenMin),
+        };
+        for (w, h) in [(160u16, 48u16), (120, 30), (100, 24), (80, 24), (20, 5)] {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            term.draw(|frame| render(frame, &data)).unwrap();
+        }
     }
 
     /// Mouse clicks select exactly the drawn tabs: each tab's x-range —
