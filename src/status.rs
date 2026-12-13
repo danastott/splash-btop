@@ -302,6 +302,9 @@ impl StatusDoc {
         grammar_cache_misses => ["grammar_cache", "misses"],
         draft_context_resets => ["draft_context", "resets"],
         console_dropped_lines => ["console", "dropped_lines"],
+        // The lifetime SSD byte counters, for the per-second rates.
+        disk_written_bytes => ["disk", "written_bytes"],
+        disk_read_bytes => ["disk", "read_bytes"],
         // The damage counter lives under `disk` in schema 8.
         disk_checksum_failures => ["disk", "damage", "checksum_failures"],
     }

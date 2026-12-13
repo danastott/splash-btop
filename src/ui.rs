@@ -12,8 +12,10 @@ use crate::alerts::Severity;
 use crate::discovery::Attempt;
 use crate::formatters;
 use crate::harness::HarnessConfigState;
+use crate::histogram;
 use crate::logtail::{LogEvent, LogRequest};
 use crate::procutil;
+use crate::rates::{trend, Trend};
 use crate::snapshot::Snapshot;
 use crate::status::StatusDoc;
 
@@ -106,6 +108,12 @@ pub struct ViewState {
     /// The HISTORY chart's zoom window — `+`/`=` zooms in, `-`/`_`
     /// out through [HistoryWindow].
     pub window: HistoryWindow,
+
+    // --- phase 2: chart overlay ---
+    /// `o` cycles an overlay series on the history chart: None off,
+    /// else the chart series whose markers ride over the bars (GPU,
+    /// MEM, DECODE, RAM in that order).
+    pub overlay: Option<usize>,
 }
 
 /// The HISTORY chart's zoom window: the newest `secs()` of samples the
@@ -189,13 +197,14 @@ pub struct SeriesView {
 }
 
 /// The series the HISTORY strip tabs through, in order.
-pub const HISTORY_SERIES: usize = 10;
+pub const HISTORY_SERIES: usize = 13;
 
 /// The tab labels in [HISTORY_SERIES] order — the single source the
 /// chart's tabs and mouse hit-testing both read, so a click on a drawn
 /// tab selects exactly that series.
 pub const HISTORY_LABELS: [&str; HISTORY_SERIES] = [
-    "DECODE", "PREFILL", "GPU", "CPU", "RAM", "CACHE", "TTFT", "ITL", "QUEUE", "MEM",
+    "DECODE", "PREFILL", "GPU", "CPU", "RAM", "CACHE", "TTFT", "ITL", "QUEUE", "MEM", "REQ/s",
+    "SSD W", "KV",
 ];
 
 impl UiData<'_> {
@@ -307,6 +316,7 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) -> Option<Rect> {
             3 => render_events(frame, data, band),
             4 => render_storage(frame, data, band),
             5 => render_host(frame, data, band),
+            6 => render_latency(frame, data, band),
             _ => {}
         }
         render_footer(
@@ -812,7 +822,7 @@ fn render_throughput(frame: &mut Frame, data: &UiData, area: Rect) {
     let Some(doc) = &data.snap.status else {
         return;
     };
-    let lines: Vec<Line> = throughput_lines(data, doc)
+    let lines: Vec<Line> = throughput_lines(data, doc, area.width as usize)
         .into_iter()
         .map(Line::from)
         .collect();
@@ -1122,7 +1132,7 @@ fn render_server(frame: &mut Frame, data: &UiData, area: Rect) {
     let mut columns: usize = if w >= 104 { 3 } else { 2 };
     let mut col_width = ((w.saturating_sub(8)) / columns).max(20);
 
-    let throughput = throughput_lines(data, doc);
+    let throughput = throughput_lines(data, doc, col_width.saturating_sub(2));
     // The column grid only holds while no row's earlier column outgrows
     // col_width: a long value would push the next column off its start.
     // Widen the column when the widened grid still fits; otherwise drop
@@ -1289,7 +1299,61 @@ fn kv_spans<'a>(data: &UiData, key: &str, value: &str, value_style: Style) -> Ve
     ]
 }
 
-fn throughput_lines<'a>(data: &UiData, doc: &StatusDoc) -> Vec<Vec<Span<'a>>> {
+/// The windowed values of one history series, by label — empty when
+/// the series is not in the chart (no history, a capture without it).
+fn series_values<'a>(data: &'a UiData, label: &str) -> &'a [Option<f64>] {
+    data.history
+        .iter()
+        .find(|s| s.label == label)
+        .map(|s| s.values.as_slice())
+        .unwrap_or(&[])
+}
+
+/// The trend arrow for one history series: ↑ warn when rising — worse
+/// for the latency figures — ↓ ok when falling, nothing when flat or
+/// the data is too thin to call.
+fn trend_spans(data: &UiData, label: &str) -> Vec<Span<'static>> {
+    let p = data.theme;
+    match trend(series_values(data, label)) {
+        Some(Trend::Up) => vec![Span::styled("↑", data.style(p.warn, false))],
+        Some(Trend::Down) => vec![Span::styled("↓", data.style(p.ok, false))],
+        _ => Vec::new(),
+    }
+}
+
+/// One percentile row — `p50 v  p95 v` — with the trend arrow behind
+/// the p50 figure when the series' trend reads a direction and the row
+/// still fits `room` columns, so an arrow never widens the grid: the
+/// room is the column's width less the two-space gap the next column
+/// needs.
+fn latency_kv<'a>(
+    data: &UiData,
+    key: &str,
+    p50: Option<f64>,
+    p95: Option<f64>,
+    series: &str,
+    room: usize,
+) -> Vec<Span<'a>> {
+    let p = data.theme;
+    let p95_s = format!("  p95 {}", formatters::ms(p95));
+    let mut spans = vec![
+        Span::styled(format!("{key:<12}"), data.style(p.muted, false)),
+        Span::styled(
+            format!("p50 {}", formatters::ms(p50)),
+            data.style(p.label, false),
+        ),
+    ];
+    // The arrow rides only when the whole row — arrow included — still
+    // fits the room, so a marked row never outgrows the column.
+    let row_w: usize = spans.iter().map(|s| s.width()).sum::<usize>() + p95_s.chars().count();
+    if room > row_w {
+        spans.extend(trend_spans(data, series));
+    }
+    spans.push(Span::styled(p95_s, data.style(p.label, false)));
+    spans
+}
+
+fn throughput_lines<'a>(data: &UiData, doc: &StatusDoc, room: usize) -> Vec<Vec<Span<'a>>> {
     let p = data.theme;
     let mut out: Vec<Vec<Span>> = Vec::new();
     out.push(vec![Span::styled("THROUGHPUT", data.style(p.label, true))]);
@@ -1319,25 +1383,21 @@ fn throughput_lines<'a>(data: &UiData, doc: &StatusDoc) -> Vec<Vec<Span<'a>>> {
             data.style(p.ok, false),
         ));
     }
-    out.push(kv_spans(
+    out.push(latency_kv(
         data,
         "ttft",
-        &format!(
-            "p50 {}  p95 {}",
-            formatters::ms(doc.ttft_p50_ms()),
-            formatters::ms(doc.ttft_p95_ms())
-        ),
-        data.style(p.label, false),
+        doc.ttft_p50_ms(),
+        doc.ttft_p95_ms(),
+        "TTFT",
+        room,
     ));
-    out.push(kv_spans(
+    out.push(latency_kv(
         data,
         "itl",
-        &format!(
-            "p50 {}  p95 {}",
-            formatters::ms(doc.itl_p50_ms()),
-            formatters::ms(doc.itl_p95_ms())
-        ),
-        data.style(p.label, false),
+        doc.itl_p50_ms(),
+        doc.itl_p95_ms(),
+        "ITL",
+        room,
     ));
     out.push(kv_spans(
         data,
@@ -3152,6 +3212,175 @@ fn host_process_lines<'a>(data: &UiData, w: usize) -> Vec<Line<'a>> {
     lines
 }
 
+// MARK: - Latency pane
+
+/// The eight glyphs of the occupancy bar, one per eighth of the
+/// fullest bucket.
+const OCCUPANCY_GLYPHS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// A latency in seconds, human: milliseconds below a second, seconds
+/// above, infinity as a glyph — the buckets span a millisecond to half
+/// an hour, and one decimal of the native unit reads at every scale.
+fn latency_secs(v: Option<f64>) -> String {
+    match v {
+        None => "—".to_string(),
+        Some(v) if v.is_infinite() => "∞".to_string(),
+        Some(v) if v < 1.0 => {
+            let ms = v * 1000.0;
+            if ms < 10.0 {
+                format!("{ms:.1}ms")
+            } else {
+                format!("{ms:.0}ms")
+            }
+        }
+        Some(v) if v < 60.0 => format!("{v:.1}s"),
+        Some(v) => format!("{v:.0}s"),
+    }
+}
+
+/// One histogram row: the name, the window's figures, and the
+/// occupancy bar — one glyph per bucket, as many as the room left
+/// holds. The columns drop from the least important end as the pane
+/// narrows: the bar and the count first, then the mean, then p99.
+fn latency_row_spans(data: &UiData, row: &histogram::LatencyRow, w: usize) -> Vec<Span<'static>> {
+    let p = data.theme;
+    let mut spans = vec![Span::styled(
+        format!("  {:<17}", row.name),
+        data.style(p.label, false),
+    )];
+    let mut used = 2 + 17;
+    let stat = |spans: &mut Vec<Span<'static>>, used: &mut usize, s: String| {
+        spans.push(Span::styled(format!("  {s}"), data.style(p.accent, false)));
+        *used += 2 + s.chars().count();
+    };
+    if w >= 68 {
+        stat(
+            &mut spans,
+            &mut used,
+            format!("n {}", formatters::int(Some(row.count as f64))),
+        );
+    }
+    if w >= 88 {
+        stat(
+            &mut spans,
+            &mut used,
+            format!("mean {}", latency_secs(row.mean)),
+        );
+    }
+    stat(
+        &mut spans,
+        &mut used,
+        format!("p50 {}", latency_secs(row.p50)),
+    );
+    stat(
+        &mut spans,
+        &mut used,
+        format!("p95 {}", latency_secs(row.p95)),
+    );
+    if w >= 48 {
+        stat(
+            &mut spans,
+            &mut used,
+            format!("p99 {}", latency_secs(row.p99)),
+        );
+    }
+    let room = w.saturating_sub(used);
+    if w >= 68 && room >= 1 && row.count > 0 {
+        let bar: String = row
+            .occupancy
+            .iter()
+            .take(room)
+            .map(|o| {
+                let level = (o.clamp(0.0, 1.0) * 7.0).round() as usize;
+                OCCUPANCY_GLYPHS[level.min(7)]
+            })
+            .collect();
+        spans.push(Span::styled(format!("  {bar}"), data.style(p.muted, false)));
+    }
+    spans
+}
+
+/// One rate as "1.2/s"; an em-dash until the counter has two
+/// observations to difference.
+fn rate_s(v: Option<f64>) -> String {
+    v.map(|v| format!("{v:.1}/s"))
+        .unwrap_or_else(|| "—".to_string())
+}
+
+/// One byte rate as "12.3MB/s"; an em-dash when absent.
+fn mbs_s(v: Option<f64>) -> String {
+    v.map(|v| format!("{v:.1}MB/s"))
+        .unwrap_or_else(|| "—".to_string())
+}
+
+/// The RATES block: the per-second counter rates — four per row while
+/// the pane is wide, two while it is mid, one below that.
+fn rates_lines(data: &UiData, w: usize) -> Vec<Line<'static>> {
+    let p = data.theme;
+    let r = &data.snap.rates;
+    let items: [(&str, String); 8] = [
+        ("req", rate_s(r.requests_per_second)),
+        ("err", rate_s(r.error_rate)),
+        ("out", rate_s(r.output_tps)),
+        ("in", rate_s(r.prompt_tps)),
+        ("ssdW", mbs_s(r.ssd_write_mbs)),
+        ("ssdR", mbs_s(r.ssd_read_mbs)),
+        ("wts", mbs_s(r.weights_read_mbs)),
+        ("cache", rate_s(r.cache_reuse_tps)),
+    ];
+    let per_row = if w >= 76 {
+        4
+    } else if w >= 48 {
+        2
+    } else {
+        1
+    };
+    let mut lines = vec![Line::from(Span::styled("RATES", data.style(p.label, true)))];
+    for chunk in items.chunks(per_row) {
+        let mut spans = vec![Span::raw("  ")];
+        for (i, (key, value)) in chunk.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw("  "));
+            }
+            spans.push(Span::styled(format!("{key} "), data.style(p.muted, false)));
+            spans.push(Span::styled(value.clone(), data.style(p.label, false)));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+/// The LATENCY pane (focus 6): one row per histogram /status carries —
+/// the request-side stages first, then any other the server reports —
+/// with the windowed figures (count, mean and percentiles over the
+/// last ~60 s of traffic, the lifetime while the window has no delta
+/// yet) and a per-bucket occupancy bar; the RATES block carries the
+/// per-second counter rates. Columns drop from the least important end
+/// as the pane narrows; a short pane drops the bottom rows first, so
+/// the rates survive over the extra histograms.
+fn render_latency(frame: &mut Frame, data: &UiData, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let p = data.theme;
+    let w = area.width as usize;
+    let rows = &data.snap.latency;
+    let mut lines: Vec<Line> = vec![Line::from(Span::styled(
+        "LATENCY",
+        data.style(p.label, true),
+    ))];
+    let split = rows.len().min(histogram::PRIMARY.len());
+    for row in &rows[..split] {
+        lines.push(Line::from(latency_row_spans(data, row, w)));
+    }
+    lines.extend(rates_lines(data, w));
+    for row in &rows[split..] {
+        lines.push(Line::from(latency_row_spans(data, row, w)));
+    }
+    lines.truncate(area.height as usize);
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
 // MARK: - System & footer
 
 /// The current values as a 2-row × 3-col table: one cell per metric —
@@ -3269,6 +3498,13 @@ pub fn history_tab_hit(
     None
 }
 
+/// The zoom window's length in samples at the refresh interval — what
+/// `History::values_tail` is asked for, and the time axis the chart maps
+/// onto its columns.
+fn window_span(data: &UiData) -> usize {
+    (data.view.window.secs() as f64 / data.interval.max(0.001)).ceil() as usize
+}
+
 /// Map one window's samples onto the chart's columns. `span` is the
 /// window's length in samples: the time axis always covers the whole
 /// span, newest at the right edge, so the chart fills its width whether
@@ -3347,8 +3583,7 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
     // bucket per column. The right edge is "now"; a window with fewer
     // samples than columns right-aligns, its empty left part "not
     // sampled yet".
-    let span = (data.view.window.secs() as f64 / data.interval.max(0.001)).ceil() as usize;
-    let values = downsample(&series.values, cols, series.kind, span);
+    let values = downsample(&series.values, cols, series.kind, window_span(data));
     let scale = match series.kind {
         SeriesKind::Load | SeriesKind::Hit => Some((0.0, 1.0)),
         // Speed autoscales to the window's own range: a steady decode
@@ -3383,6 +3618,15 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
             data.style(p.muted, false)
         };
         head.push(Span::styled(text.clone(), style));
+    }
+    // The overlay names itself on the head as "+SERIES" — appended
+    // after every tab piece, so the hit-test's tab offsets never
+    // shift and the strip's click region stays exact.
+    if let Some(ov) = data.view.overlay.and_then(|i| data.history.get(i)) {
+        head.push(Span::styled(
+            format!(" +{}", ov.label),
+            data.style(p.accent, false),
+        ));
     }
     // The head names the selected zoom window — the chart shows exactly
     // this much history, bucketed down to the columns.
@@ -3462,7 +3706,10 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(head)), Rect { height: 1, ..area });
 
     let Some((lo, hi)) = scale else {
-        // Nothing sampled yet: the tab strip above already rendered.
+        // Nothing sampled for the selected series: the tab strip above
+        // already rendered — and the overlay, if any, still marks its
+        // own series over the empty chart.
+        draw_overlay(frame.buffer_mut(), data, area, cols, bar_h);
         return;
     };
     let span = hi - lo;
@@ -3488,6 +3735,49 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
             buf[pos] = cell;
         }
     }
+
+    draw_overlay(buf, data, area, cols, bar_h);
+}
+
+/// The overlay markers: the marked series over the bars, one marker
+/// per column at its own normalized height — the same window and
+/// downsample as the bars, so a marker sits on exactly the column it
+/// describes. A marker never climbs past the bar area: the head line's
+/// tab strip keeps its full hit region.
+fn draw_overlay(
+    buf: &mut ratatui::buffer::Buffer,
+    data: &UiData,
+    area: Rect,
+    cols: usize,
+    bar_h: usize,
+) {
+    let p = data.theme;
+    let Some(ov) = data.view.overlay.and_then(|i| data.history.get(i)) else {
+        return;
+    };
+    let ov_values = downsample(&ov.values, cols, ov.kind, window_span(data));
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for v in ov_values.iter().filter_map(|v| *v) {
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    let span = hi - lo;
+    for (x, v) in ov_values.iter().enumerate() {
+        let Some(v) = v else { continue };
+        // A steady series marks mid-height, like the flat band the
+        // bars draw for it.
+        let h = if span <= 0.0 {
+            (bar_h / 2).max(1)
+        } else {
+            (((v - lo) / span) * bar_h as f64).round() as usize
+        }
+        .clamp(1, bar_h);
+        let pos = (area.x + x as u16, area.y + area.height - h as u16);
+        let mut cell = ratatui::buffer::Cell::new("•");
+        cell.set_style(data.style(p.accent, false));
+        buf[pos] = cell;
+    }
 }
 
 fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
@@ -3504,7 +3794,8 @@ fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
             ("r", "refresh"),
             ("t", "theme"),
             ("tab", "graph"),
-            ("1-5", "panes"),
+            ("o", "overlay"),
+            ("1-6", "panes"),
             ("?", "help"),
         ],
         0 if w >= 100 => vec![
@@ -3663,14 +3954,11 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
         ("q", "quit"),
         ("r", "refresh now"),
         ("t", "cycle theme (default → dracula → light)"),
-        ("Tab / ⇧Tab", "pick the history graph shown"),
+        ("Tab / ⇧Tab", "pick the graph; o overlays a series"),
         ("space", "pause / resume (recording continues)"),
         ("+ / -", "zoom the history window (2m → 6h)"),
         ("click", "select a history tab"),
-        (
-            "1 / 2 / 3 / 4 / 5",
-            "focus server / requests / events / storage / host",
-        ),
+        ("1 – 6", "focus server/requests/events/storage/host/latency"),
         ("j / k · ↑ / ↓", "move the request selection; scroll events"),
         ("Enter", "the selected request's detail"),
         ("0", "show every panel again"),
@@ -3689,8 +3977,8 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
         "server's own counters. Read-only: it never changes your",
         "server or harness configuration.",
         "",
-        "Focus: 1 server · 2 requests · 3 events · 4 storage · 5 host. In the",
-        "requests pane j/k select, Enter opens detail; in events j/k",
+        "Focus 1-6: server, requests, events, storage, host, latency.",
+        "In requests j/k select, Enter opens detail; in events j/k",
         "scroll. +/- zoom the history window (2m–6h); space freezes",
         "the display while recording continues. History persists.",
         "",
@@ -4399,6 +4687,103 @@ mod tests {
         assert!(gap >= 2, "the columns need a gap, got {gap}: {line:?}");
     }
 
+    /// The THROUGHPUT panel's trend arrows: a rising TTFT window marks
+    /// ↑ (worse), a falling ITL window marks ↓ (better) — and the
+    /// arrow never shifts the grid columns. With no history the trend
+    /// cannot read and nothing marks.
+    #[test]
+    fn test_trend_arrows_in_throughput() {
+        let doc = StatusDoc::parse(
+            br#"{"metrics":{"ttft_ms":{"p50":2.4,"p95":25800.0},"itl_ms":{"p50":7.7,"p95":21.7}},
+                 "scheduler":{"queued":0,"prefill":0,"decode":0,"waiting_resources":0},
+                 "http":{"requests":{"active":0,"capacity":32},"connections":{"active":1,"capacity":96}}}"#,
+        )
+        .unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            ..Default::default()
+        };
+        // A rising TTFT window and a falling ITL window: the newest
+        // ten samples sit well above the thirty before them — and
+        // vice versa.
+        let series = |label: &'static str, rise: bool| SeriesView {
+            label,
+            kind: SeriesKind::Time,
+            values: (0..40)
+                .map(|i| {
+                    let v = if i < 30 { 1.0 } else { 2.0 };
+                    Some(if rise { v } else { 3.0 - v })
+                })
+                .collect(),
+        };
+        let history = vec![series("TTFT", true), series("ITL", false)];
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history,
+            history_tab: 0,
+            focus: 0,
+            view: ViewState::default(),
+        };
+        let draw = |data: &UiData| {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 12)).unwrap();
+            term.draw(|frame| render_server(frame, data, frame.area()))
+                .unwrap();
+            let buffer = term.backend().buffer().clone();
+            (0..12u16)
+                .map(|y| {
+                    (0..140)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let rows = draw(&data);
+        let row_of = |word: &str| {
+            rows.iter()
+                .find(|r| r.contains(word))
+                .unwrap_or_else(|| panic!("{word} row missing"))
+                .clone()
+        };
+        let ttft = row_of("ttft");
+        let itl = row_of("itl");
+        assert!(ttft.contains('↑'), "the rising TTFT marks up: {ttft:?}");
+        assert!(itl.contains('↓'), "the falling ITL marks down: {itl:?}");
+        // The arrow never shifts the grid: the scheduler labels keep
+        // one column start, exactly as without the arrows.
+        let start = |word: &str| -> Option<usize> {
+            rows.iter()
+                .position(|r| r.contains(word))
+                .and_then(|y| rows[y].find(word).map(|b| rows[y][..b].chars().count()))
+        };
+        let queued = start("queued").expect("queued row");
+        let waiting = start("waiting").expect("waiting row");
+        let http = start("http").expect("http row");
+        let conn = start("conn").expect("conn row");
+        assert_eq!(
+            (waiting, http, conn),
+            (queued, queued, queued),
+            "scheduler labels share one column start"
+        );
+        // Without history the trend cannot read: no arrows anywhere.
+        let quiet = UiData {
+            history: vec![],
+            ..data
+        };
+        let quiet_rows = draw(&quiet);
+        assert!(
+            !quiet_rows
+                .iter()
+                .any(|r| r.contains('↑') || r.contains('↓')),
+            "no history, no arrows: {quiet_rows:?}"
+        );
+    }
+
     /// The CACHE section is a key/value column like the other panels:
     /// one metric per row, every figure present even in a narrow pane.
     #[test]
@@ -4795,6 +5180,130 @@ mod tests {
         assert_eq!(downsample(&[], 3, SeriesKind::Speed, 3), vec![None; 3]);
     }
 
+    /// The overlay marks the selected series over the bars: one marker
+    /// per column at its own normalized height, on the same window and
+    /// downsample as the bars — and never on the head line, whose tab
+    /// strip keeps its full hit region.
+    #[test]
+    fn test_overlay_marks_series_columns() {
+        let snap = Snapshot::default();
+        let bars = SeriesView {
+            label: "DECODE",
+            kind: SeriesKind::Speed,
+            values: (0..26).map(|i| Some(10.0 + i as f64)).collect(),
+        };
+        let gpu = SeriesView {
+            label: "GPU",
+            kind: SeriesKind::Load,
+            values: (0..26).map(|i| Some(i as f64 / 25.0)).collect(),
+        };
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            // 26 samples span the 2m window at this interval, so the
+            // chart maps them one to one onto its 26 columns.
+            interval: 4.7,
+            help: false,
+            attempts: &[],
+            history: vec![bars, gpu],
+            history_tab: 0,
+            focus: 0,
+            view: ViewState {
+                overlay: Some(1),
+                ..ViewState::default()
+            },
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(26, 6)).unwrap();
+        term.draw(|frame| render_history(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        // One-to-one columns: column i's marker sits h = round(i/25 *
+        // 5) rows up from the bottom (bar_h = 5), never on the head.
+        let marker_count = |buffer: &ratatui::buffer::Buffer| -> usize {
+            (0..6u16)
+                .flat_map(|y| (0..26u16).map(move |x| (x, y)))
+                .filter(|&(x, y)| buffer[(x, y)].symbol() == "•")
+                .count()
+        };
+        assert_eq!(marker_count(&buffer), 26, "every column marks");
+        for i in 0..26usize {
+            let h = (((i as f64 / 25.0) * 5.0).round() as usize).clamp(1, 5);
+            assert_eq!(
+                buffer[(i as u16, 6 - h as u16)].symbol(),
+                "•",
+                "column {i} marks at height {h}"
+            );
+        }
+        // The head names the overlay, and no marker touches it.
+        let head: String = (0..26).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert!(
+            head.contains("+GPU"),
+            "the head names the overlay: {head:?}"
+        );
+        assert!(
+            (0..26u16).all(|x| buffer[(x, 0)].symbol() != "•"),
+            "the head row carries no marker"
+        );
+
+        // A 40-sample window buckets onto the same 26 columns (Load
+        // keeps the mean): the markers follow the very buckets the
+        // downsample yields — and an all-gap bucket marks nothing.
+        let ov40: Vec<Option<f64>> = (0..40)
+            .map(|i| {
+                if i < 1 {
+                    None // the first bucket samples only this: a gap
+                } else {
+                    Some((i % 20) as f64 / 19.0)
+                }
+            })
+            .collect();
+        let expected = downsample(&ov40, 26, SeriesKind::Load, 40);
+        assert!(expected[0].is_none(), "the fixture opens with a gap");
+        let lo = expected
+            .iter()
+            .filter_map(|v| *v)
+            .fold(f64::INFINITY, f64::min);
+        let hi = expected
+            .iter()
+            .filter_map(|v| *v)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(hi > lo, "the fixture spans a range");
+        let bars = SeriesView {
+            label: "DECODE",
+            kind: SeriesKind::Speed,
+            values: (0..26).map(|i| Some(10.0 + i as f64)).collect(),
+        };
+        let gpu = SeriesView {
+            label: "GPU",
+            kind: SeriesKind::Load,
+            values: ov40,
+        };
+        let data = UiData {
+            history: vec![bars, gpu],
+            interval: 3.0, // 40 samples span the window
+            ..data
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(26, 6)).unwrap();
+        term.draw(|frame| render_history(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        for (x, v) in expected.iter().enumerate() {
+            let col: String = (1..6u16).map(|y| buffer[(x as u16, y)].symbol()).collect();
+            match v {
+                Some(v) => {
+                    let h = (((v - lo) / (hi - lo) * 5.0).round() as usize).clamp(1, 5);
+                    assert_eq!(
+                        buffer[(x as u16, 6 - h as u16)].symbol(),
+                        "•",
+                        "column {x} marks its bucket"
+                    );
+                }
+                None => assert!(!col.contains('•'), "a gap column marks nothing: {col:?}"),
+            }
+        }
+    }
+
     /// The zoom window steps 2m → 10m → 1h → 6h with matching labels
     /// and second counts, clamped at both ends.
     #[test]
@@ -4872,6 +5381,7 @@ mod tests {
     fn test_renders_at_every_target_size() {
         let labels = [
             "DECODE", "PREFILL", "GPU", "CPU", "RAM", "CACHE", "TTFT", "ITL", "QUEUE", "MEM",
+            "REQ/s", "SSD W", "KV",
         ];
         let kinds = [
             SeriesKind::Speed,
@@ -4882,6 +5392,9 @@ mod tests {
             SeriesKind::Hit,
             SeriesKind::Time,
             SeriesKind::Time,
+            SeriesKind::Count,
+            SeriesKind::Load,
+            SeriesKind::Count,
             SeriesKind::Count,
             SeriesKind::Load,
         ];
@@ -5102,7 +5615,7 @@ mod tests {
                 None,
                 "HISTORY word at {w}x{h}"
             );
-            let tail_col = line.find("MEM").expect("MEM tab") + "MEM".len();
+            let tail_col = line.find("KV").expect("KV tab") + "KV".len();
             assert_eq!(
                 history_tab_hit(rect, rect.x + tail_col as u16, rect.y, &HISTORY_LABELS, sel),
                 None,
@@ -6036,7 +6549,7 @@ mod tests {
             ..Default::default()
         };
         for (width, height) in [(20, 5), (80, 24), (100, 24), (120, 30), (160, 48)] {
-            for focus in 0..=4u8 {
+            for focus in 0..=6u8 {
                 for view in [
                     ViewState::default(),
                     ViewState {
@@ -6053,6 +6566,60 @@ mod tests {
                     term.draw(|frame| render(frame, &data)).unwrap();
                 }
             }
+        }
+    }
+
+    /// The LATENCY pane (focus 6) renders at every target size: the
+    /// histogram rows and the RATES block at the usable sizes, and no
+    /// panic at the 20x5 sliver, where the pane keeps its title and
+    /// drops the rest.
+    #[test]
+    fn test_latency_pane_at_sizes() {
+        let row = |name: &str, count: i64| histogram::LatencyRow {
+            name: name.to_string(),
+            count,
+            mean: Some(0.25),
+            p50: Some(0.1),
+            p95: Some(1.5),
+            p99: Some(30.0),
+            occupancy: vec![0.2, 0.6, 1.0, 0.4],
+        };
+        let latency: Vec<histogram::LatencyRow> = histogram::PRIMARY
+            .iter()
+            .map(|n| row(n, 100))
+            .chain(std::iter::once(row("upload", 7)))
+            .collect();
+        let snap = Snapshot {
+            port: Some(8000),
+            latency,
+            rates: crate::rates::Rates {
+                requests_per_second: Some(1.5),
+                output_tps: Some(340.0),
+                ssd_write_mbs: Some(12.5),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let data = pane_data(&snap, 6, ViewState::default(), false);
+        for (w, h) in [(160u16, 48u16), (120, 30), (80, 24), (20, 5)] {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            term.draw(|frame| render(frame, &data)).unwrap();
+            let content = buffer_text(term.backend().buffer(), w, h);
+            assert!(content.contains("LATENCY"), "{w}x{h}: {content:?}");
+            if (w, h) == (20, 5) {
+                continue; // the sliver keeps the title and drops the rest
+            }
+            assert!(content.contains("http_request"), "{w}x{h}: {content:?}");
+            assert!(
+                content.contains("upload"),
+                "{w}x{h}: extras trail: {content:?}"
+            );
+            assert!(content.contains("RATES"), "{w}x{h}");
+            assert!(content.contains("req 1.5/s"), "{w}x{h}");
+            assert!(content.contains("ssdW 12.5MB/s"), "{w}x{h}");
+            // The occupancy bar draws: the fullest bucket is a full block.
+            assert!(content.contains('█'), "{w}x{h}: {content:?}");
         }
     }
 }

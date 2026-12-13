@@ -31,8 +31,8 @@ below:
 
 ![The dashboard: live gauges, history chart and metric grid](screenshots/dashboard.png)
 
-`Tab` cycles the chart through the ten series — the brackets show the
-selected one, here GPU:
+`Tab` cycles the chart through the thirteen series — the brackets show
+the selected one, here GPU:
 
 ![The history chart on the GPU series](screenshots/history-gpu.png)
 
@@ -85,7 +85,8 @@ splash-btop --no-color
 | `r` | refresh now |
 | `t` | cycle theme (saved to the config) |
 | `Tab` / `Shift-Tab` | pick which history graph the bars show |
-| `1` / `2` / `3` / `4` / `5` | focus the server / requests / events / storage / host pane |
+| `o` | overlay a series on the history chart (GPU → MEM → DECODE → RAM) |
+| `1` – `6` | focus the server / requests / events / storage / host / latency pane |
 | `space` | pause / resume the display (recording continues underneath) |
 | `+` / `-` | zoom the history window (2m → 10m → 1h → 6h) |
 | `j` / `k` (or ↑ / ↓) | move the request selection; scroll the events timeline |
@@ -100,7 +101,9 @@ splash-btop --no-color
 - **Throughput** — prefill and decode tok/s, current
   batch speed, TTFT, ITL and decode-gap percentiles (splash 1.8.1+
   counts the engine's GPU-share pauses among the gaps), total output
-  tokens, DFlash2 draft acceptance.
+  tokens, DFlash2 draft acceptance. A trend arrow rides the TTFT and
+  ITL p50s when the recent window turns against them: ↑ for a rise,
+  ↓ for a fall — higher TTFT and ITL are worse.
 - **Scheduler** — active state (idle/prefilling/decoding),
   queued/prefilling/decoding, admission waits, HTTP and
   connection load, the concurrent-request limit.
@@ -128,6 +131,15 @@ splash-btop --no-color
   counters (spilled pages, quota, restore p95), the SSD write budget
   gauge with its gate, deferred time and checksum damage, and the
   image/grammar/draft counters.
+- **Latency** — the per-stage latency histograms `/status` carries
+  (request, TTFT, queue, output interval, grammar, images, and any
+  other stage the server reports) over the last ~60 seconds of
+  traffic: the window's count and mean, p50/p95/p99 interpolated
+  within the Prometheus-style buckets, and a per-bucket occupancy
+  bar. A RATES block under them carries the per-second counter
+  rates — requests, errors, output and prompt tokens, SSD
+  read/write, weights reads, cache reuse — each an em-dash until its
+  counter has two observations to difference. `6` focuses the pane.
 - **System** — the current values in a 2-row × 3-col table: DECODE and
   PREFILL tok/s (live batch speed while the phase runs), GPU and CPU,
   RAM and cache hit rate, each column pairing two metrics, each with a
@@ -148,7 +160,11 @@ splash-btop --no-color
   60 s and on exit, reloaded on the next run behind an honest gap
   for the elapsed time; a changed `--interval` starts the chart
   fresh. `Tab` / `Shift-Tab` tabs through DECODE, PREFILL, GPU, CPU,
-  RAM, CACHE, TTFT, ITL, QUEUE and MEM. GPU utilization is the
+  RAM, CACHE, TTFT, ITL, QUEUE, MEM, REQ/s (requests per second),
+  SSD W (megabytes written per second) and KV (the share of KV pages
+  in use). `o` overlays a second series — GPU, MEM, DECODE or RAM —
+  as markers over the bars at their own height, named on the head
+  line. GPU utilization is the
   driver's PerformanceStatistics — the figure Activity Monitor's GPU
   history uses — read without privileges.
 
