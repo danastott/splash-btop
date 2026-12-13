@@ -10,7 +10,8 @@ use ratatui::{
 
 use crate::discovery::Attempt;
 use crate::formatters;
-use crate::logtail::LogRequest;
+use crate::harness::HarnessConfigState;
+use crate::logtail::{LogEvent, LogRequest};
 use crate::procutil;
 use crate::snapshot::Snapshot;
 use crate::status::StatusDoc;
@@ -78,7 +79,6 @@ pub struct UiData<'a> {
     pub history: Vec<SeriesView>,
     pub history_tab: usize,
     pub focus: u8,
-    #[allow(dead_code)] // read as the view-state features land
     pub view: ViewState,
 }
 
@@ -88,7 +88,15 @@ pub struct UiData<'a> {
 #[derive(Debug, Default, Clone)]
 pub struct ViewState {
     // --- panes, request selection (phase 1) ---
-
+    /// The request the requests pane (focus 2) has selected: its id, so
+    /// a newly finished request arriving above it never moves the
+    /// selection. None when nothing is selected.
+    pub request_selected: Option<i64>,
+    /// Whether the selected request's detail overlay is open (focus 2).
+    pub request_detail: bool,
+    /// Timeline rows scrolled past the newest event in the events pane
+    /// (focus 3); 0 shows the newest first.
+    pub events_scroll: usize,
     // --- pause, history window (phase 5) ---
 }
 
@@ -209,7 +217,7 @@ pub fn render_capture(frame: &mut Frame, data: &UiData) -> Option<Rect> {
 // MARK: - Main frame
 
 fn render_main(frame: &mut Frame, data: &UiData, area: Rect) -> Option<Rect> {
-    // Focus mode (1/2/3): one pane at a time; header and footer stay.
+    // Focus mode (1/2/3/4): one pane at a time; header and footer stay.
     if data.focus != 0 {
         render_header(frame, data, Rect { height: 2, ..area });
         let band = Rect {
@@ -219,7 +227,18 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) -> Option<Rect> {
         };
         match data.focus {
             1 => render_server(frame, data, band),
-            2 => render_requests(frame, data, band),
+            2 => {
+                render_requests(frame, data, band);
+                // The detail overlay rides the requests pane: Enter
+                // toggles it, Esc closes it again.
+                if data.view.request_detail {
+                    if let Some(id) = data.view.request_selected {
+                        render_request_detail(frame, data, band, id);
+                    }
+                }
+            }
+            3 => render_events(frame, data, band),
+            4 => render_storage(frame, data, band),
             _ => {}
         }
         render_footer(
@@ -1021,8 +1040,29 @@ fn render_server(frame: &mut Frame, data: &UiData, area: Rect) {
     let memory = memory_lines(data, doc, col_width, area.height as usize);
     chosen.push(&memory);
 
+    let mut lines = grid_rows(&chosen, col_width);
+    if columns == 2 {
+        if let Some(line) = compact_scheduler_line(data, doc) {
+            lines.push(line);
+        }
+    }
+    // A free row under the grid: the agents tally, which the events pane
+    // spells out in full. With no row to spare it is skipped — the grid
+    // height never grows for it.
+    if lines.len() < area.height as usize {
+        if let Some(line) = agents_summary_line(data) {
+            lines.push(line);
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// The column grid's rows: every column padded to `col_width` so the next
+/// column's keys share one start; a column shorter than the tallest simply
+/// ends its rows. Shared by the server block and the storage pane.
+fn grid_rows<'a>(chosen: &[&Vec<Vec<Span<'a>>>], col_width: usize) -> Vec<Line<'a>> {
     let rows = chosen.iter().map(|c| c.len()).max().unwrap_or(0);
-    let mut lines: Vec<Line> = Vec::with_capacity(rows + 2);
+    let mut lines: Vec<Line> = Vec::with_capacity(rows);
     for row in 0..rows {
         let mut spans: Vec<Span> = Vec::new();
         for (idx, col) in chosen.iter().enumerate() {
@@ -1039,12 +1079,39 @@ fn render_server(frame: &mut Frame, data: &UiData, area: Rect) {
         }
         lines.push(Line::from(spans));
     }
-    if columns == 2 {
-        if let Some(line) = compact_scheduler_line(data, doc) {
-            lines.push(line);
-        }
+    lines
+}
+
+/// The one-row agents tally for the SERVER grid: how many harness configs
+/// point at this server versus another URL. None when neither count has
+/// anything to say — the row would be noise.
+fn agents_summary_line(data: &UiData) -> Option<Line<'static>> {
+    let connected = data
+        .snap
+        .harness_states
+        .iter()
+        .filter(|(_, _, s)| matches!(s, HarnessConfigState::Connected))
+        .count();
+    let elsewhere = data
+        .snap
+        .harness_states
+        .iter()
+        .filter(|(_, _, s)| matches!(s, HarnessConfigState::Elsewhere(_)))
+        .count();
+    if connected == 0 && elsewhere == 0 {
+        return None;
     }
-    frame.render_widget(Paragraph::new(lines), area);
+    let mut parts = Vec::new();
+    if connected > 0 {
+        parts.push(format!("{connected} connected"));
+    }
+    if elsewhere > 0 {
+        parts.push(format!("{elsewhere} elsewhere"));
+    }
+    Some(Line::from(Span::styled(
+        format!("agents {}", parts.join(" · ")),
+        data.style(data.theme.muted, false),
+    )))
 }
 
 /// The cache & disk line, its own section now that the live graph and
@@ -1218,19 +1285,45 @@ fn scheduler_lines<'a>(
         &formatters::int(doc.waiting_resources().map(|v| v as f64)),
         data.style(p.label, false),
     ));
-    if let Some(waiting) = doc.admission_waiting() {
-        if waiting > 0 {
-            let oldest = doc
-                .admission_oldest_wait_ms()
-                .map(|v| format!(", oldest {}", formatters::ms(Some(v))))
-                .unwrap_or_default();
-            out.push(kv_spans(
-                data,
-                "admission",
-                &format!("{}{oldest}", formatters::int(Some(waiting as f64))),
-                data.style(p.warn, false),
-            ));
+    // The admission explanation: why the backlog waits — memory versus
+    // slots, the oldest wait, and the stall/held/suspended flags that say
+    // it is not simply busy. The row exists only with a backlog; absent,
+    // it pushes no other row out.
+    let suspended = doc.admission_suspended().unwrap_or(0);
+    let held = doc.admission_held_behind_refusal().unwrap_or(0);
+    let stalled = doc.admission_stalled_wait_ms().unwrap_or(0.0);
+    if doc.admission_waiting().unwrap_or(0) > 0 || suspended > 0 || held > 0 {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(v) = doc.admission_waiting_memory() {
+            parts.push(format!("mem {v}"));
         }
+        if let Some(v) = doc.admission_waiting_concurrency() {
+            parts.push(format!("slots {v}"));
+        }
+        if let Some(v) = doc.admission_oldest_wait_ms() {
+            parts.push(format!("oldest {}", formatters::ms(Some(v))));
+        }
+        if stalled > 0.0 {
+            parts.push(format!("stalled {}", formatters::ms(Some(stalled))));
+        }
+        if held > 0 {
+            parts.push(format!("held {held}"));
+        }
+        if suspended > 0 {
+            parts.push(format!("suspended {suspended}"));
+        }
+        let value = if parts.is_empty() {
+            // Only the count is known: show it rather than an empty row.
+            formatters::int(doc.admission_waiting().map(|v| v as f64))
+        } else {
+            parts.join(" · ")
+        };
+        out.push(kv_spans(
+            data,
+            "admission",
+            &value,
+            data.style(p.warn, false),
+        ));
     }
     if let (Some(active), Some(capacity)) = (doc.http_active(), doc.http_capacity()) {
         out.push(kv_spans(
@@ -1353,6 +1446,22 @@ fn memory_lines<'a>(
             &format!("{} entries", formatters::int(Some(entries as f64))),
             data.style(p.label, false),
         ));
+    }
+    // The governor's uncharged slack, colored like the charged gauge it
+    // complements: green while memory is plentiful, red at the ceiling.
+    if let Some(headroom) = doc.headroom_bytes() {
+        if headroom > 0.0 {
+            let color = match (doc.charged_bytes(), doc.memory_limit_bytes()) {
+                (Some(charged), Some(limit)) if limit > 0.0 => data.level_color(charged / limit),
+                _ => p.muted,
+            };
+            out.push(kv_spans(
+                data,
+                "headroom",
+                &formatters::bytes(Some(headroom)),
+                data.style(color, false),
+            ));
+        }
     }
     if let Some(denied) = doc.denied_reservations() {
         if denied > 0 {
@@ -1621,6 +1730,185 @@ fn shorten_home(path: &str) -> String {
 }
 
 // MARK: - Requests
+
+/// The selected request's detail overlay (focus 2, Enter): every field
+/// the server and the log carry for one request, merged — the /status
+/// fields for a live request, the Done line's numbers for a finished
+/// one. A centered block, like the help overlay.
+fn render_request_detail(frame: &mut Frame, data: &UiData, area: Rect, id: i64) {
+    let p = data.theme;
+    let active = data
+        .snap
+        .status
+        .as_ref()
+        .and_then(|d| d.active_requests().into_iter().find(|r| r.id == id));
+    let logged = data
+        .snap
+        .log_finished
+        .iter()
+        .chain(data.snap.log_open.iter())
+        .find(|r| r.request_id == Some(id));
+
+    let mut lines: Vec<Line> = Vec::new();
+    if let Some(r) = &active {
+        lines.push(Line::from(kv_spans(
+            data,
+            "phase",
+            &r.phase,
+            data.style(p.accent, true),
+        )));
+        lines.push(Line::from(kv_spans(
+            data,
+            "priority",
+            &r.priority,
+            data.style(p.label, false),
+        )));
+        lines.push(Line::from(kv_spans(
+            data,
+            "kv",
+            &r.kv_mode,
+            data.style(p.label, false),
+        )));
+        if r.prompt_tokens > 0 {
+            let frac = (r.prompt_processed as f64 / r.prompt_tokens as f64).clamp(0.0, 1.0);
+            lines.push(Line::from(kv_spans(
+                data,
+                "prompt",
+                &format!(
+                    "{}/{}",
+                    formatters::tokens(Some(r.prompt_processed as f64)),
+                    formatters::tokens(Some(r.prompt_tokens as f64)),
+                ),
+                data.style(data.level_color(frac), false),
+            )));
+            lines.push(Line::from(kv_spans(
+                data,
+                "",
+                &formatters::bar(Some(frac), 24),
+                data.style(data.level_color(frac), false),
+            )));
+        }
+        let generated = if r.max_new_tokens > 0 {
+            format!(
+                "{}/{}",
+                formatters::tokens(Some(r.generated_tokens as f64)),
+                formatters::tokens(Some(r.max_new_tokens as f64)),
+            )
+        } else {
+            formatters::tokens(Some(r.generated_tokens as f64))
+        };
+        lines.push(Line::from(kv_spans(
+            data,
+            "generated",
+            &generated,
+            data.style(p.label, false),
+        )));
+        lines.push(Line::from(kv_spans(
+            data,
+            "age",
+            &formatters::ms(Some(r.age_ms)),
+            data.style(p.muted, false),
+        )));
+    }
+    if let Some(r) = logged {
+        if let Some(clock) = &r.clock {
+            lines.push(Line::from(kv_spans(
+                data,
+                "clock",
+                clock,
+                data.style(p.muted, false),
+            )));
+        }
+        if let Some(v) = r.input {
+            lines.push(Line::from(kv_spans(
+                data,
+                "input",
+                &formatters::tokens(Some(v as f64)),
+                data.style(p.label, false),
+            )));
+        }
+        if let Some(v) = r.cached {
+            lines.push(Line::from(kv_spans(
+                data,
+                "cached",
+                &formatters::tokens(Some(v as f64)),
+                data.style(p.muted, false),
+            )));
+        }
+        if let Some(v) = r.deduplicated {
+            lines.push(Line::from(kv_spans(
+                data,
+                "dedup",
+                &formatters::tokens(Some(v as f64)),
+                data.style(p.muted, false),
+            )));
+        }
+        if let Some(v) = r.output {
+            lines.push(Line::from(kv_spans(
+                data,
+                "output",
+                &formatters::tokens(Some(v as f64)),
+                data.style(p.label, false),
+            )));
+        }
+        if let Some(v) = r.ttft_seconds {
+            lines.push(Line::from(kv_spans(
+                data,
+                "TTFT",
+                &formatters::seconds(Some(v)),
+                data.style(p.label, false),
+            )));
+        }
+        if let Some(v) = r.tokens_per_second {
+            lines.push(Line::from(kv_spans(
+                data,
+                "tok/s",
+                &formatters::fixed(Some(v), 1),
+                data.style(p.accent, false),
+            )));
+        }
+        if let Some(v) = r.tokens_per_cycle {
+            lines.push(Line::from(kv_spans(
+                data,
+                "tok/cyc",
+                &formatters::fixed(Some(v), 1),
+                data.style(p.muted, false),
+            )));
+        }
+        if r.retried {
+            lines.push(Line::from(kv_spans(
+                data,
+                "retried",
+                "yes",
+                data.style(p.warn, false),
+            )));
+        }
+    }
+    if active.is_none() && logged.is_none() {
+        lines.push(Line::from(Span::styled(
+            "no longer reported by the server or the log",
+            data.style(p.muted, false),
+        )));
+    }
+
+    frame.render_widget(Clear, area);
+    let width = area.width.clamp(1, 52);
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let block_area = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(data.style(p.muted, false))
+        .title(format!(" request #{id} "));
+    let inner = block.inner(block_area);
+    frame.render_widget(block, block_area);
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
     let p = data.theme;
     if area.width == 0 {
@@ -1682,6 +1970,24 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
             .filter(|v| *v > 0.0)
     });
 
+    let col = area.width as usize;
+    // The selected request's id highlights its row in the focused pane;
+    // an id, so rows arriving above the selection never move the mark.
+    let selected = if data.focus == 2 {
+        data.view.request_selected
+    } else {
+        None
+    };
+    // A retry the log saw for an open request: /status does not carry it,
+    // the log does.
+    let retried_open: Vec<i64> = data
+        .snap
+        .log_open
+        .iter()
+        .filter(|r| r.retried)
+        .filter_map(|r| r.request_id)
+        .collect();
+
     let mut active_lines: Vec<Line> = Vec::new();
     for r in active.iter().take(6) {
         // Prefill progress first: while a request prefills its generated
@@ -1722,7 +2028,22 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
             _ => String::new(),
         };
         let gen = format!("{progress}{priority}");
-        active_lines.push(Line::from(vec![
+        // Context fill: the prompt plus what the request has generated
+        // against the model's context window — how close it is to the
+        // ceiling that ends it.
+        let ctx = data
+            .snap
+            .status
+            .as_ref()
+            .and_then(|d| d.maximum_context_tokens())
+            .filter(|max| *max > 0)
+            .map(|max| {
+                let frac =
+                    ((r.prompt_tokens + r.generated_tokens) as f64 / max as f64).clamp(0.0, 1.0);
+                (frac, format!(" · ctx {}", formatters::percent(Some(frac))))
+            });
+        let retried = retried_open.contains(&r.id);
+        let mut spans = vec![
             // Padded, not space-suffixed: wide ids stay aligned with the
             // phase column that follows.
             Span::styled(
@@ -1738,15 +2059,38 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
                 formatters::tokens(Some(r.prompt_tokens as f64))
             )),
             Span::styled(gen, data.style(p.muted, false)),
+        ];
+        if let Some((frac, text)) = &ctx {
+            spans.push(Span::styled(
+                text.clone(),
+                data.style(data.level_color(*frac), false),
+            ));
+        }
+        if retried {
+            // The log saw a retry for this request: it is not on its
+            // first attempt, which changes what a slow row means.
+            spans.push(Span::styled(" · retry", data.style(p.warn, false)));
+        }
+        spans.push(Span::styled(
             // The prefill ETA stands out in the theme's accent: it is the
             // one number worth watching while a request loads.
-            Span::styled(eta, data.style(p.accent, true)),
-            Span::styled(
-                format!(" · age {}", formatters::ms(Some(r.age_ms))),
-                data.style(p.muted, false),
-            ),
-            Span::styled(format!(" · {}", r.kv_mode), data.style(p.muted, false)),
-        ]));
+            eta,
+            data.style(p.accent, true),
+        ));
+        spans.push(Span::styled(
+            format!(" · age {}", formatters::ms(Some(r.age_ms))),
+            data.style(p.muted, false),
+        ));
+        spans.push(Span::styled(
+            format!(" · {}", r.kv_mode),
+            data.style(p.muted, false),
+        ));
+        let mut line = Line::from(spans);
+        ellipsize_line(&mut line, col);
+        if selected == Some(r.id) {
+            mark_selected(&mut line);
+        }
+        active_lines.push(line);
     }
 
     let mut finished_lines: Vec<Line> = Vec::new();
@@ -1759,8 +2103,21 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
             ));
         }
         finished_lines.push(Line::from(head));
-        for r in data.snap.log_finished.iter().take(4) {
-            finished_lines.push(log_request_line(data, r));
+        let shown: Vec<&LogRequest> = data.snap.log_finished.iter().take(4).collect();
+        // The outlier line: a TTFT over three times the visible rows'
+        // median (and over ten seconds) is a stall, not a slow day.
+        let mut ttfts: Vec<f64> = shown.iter().filter_map(|r| r.ttft_seconds).collect();
+        ttfts.sort_by(f64::total_cmp);
+        let limit = ttfts
+            .get(ttfts.len() / 2)
+            .map(|median| (*median * 3.0).max(10.0));
+        for r in shown {
+            let mut line = log_request_line(data, r, limit);
+            ellipsize_line(&mut line, col);
+            if selected == r.request_id {
+                mark_selected(&mut line);
+            }
+            finished_lines.push(line);
         }
     } else if data.snap.log_path.is_none() {
         finished_lines.push(Line::from(Span::styled(
@@ -1793,7 +2150,6 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
     // physical rows per line (with slack for word-boundary wrapping),
     // fill in priority order — title, then active, counters, finished —
     // and show what was dropped instead of clipping it invisibly.
-    let col = area.width as usize;
     let est = |l: &Line| -> usize {
         let width: usize = l.iter().map(|s| s.width()).sum();
         if width <= col {
@@ -1829,7 +2185,11 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
     frame.render_widget(Paragraph::new(out).wrap(Wrap { trim: true }), area);
 }
 
-fn log_request_line<'a>(data: &UiData, r: &LogRequest) -> Line<'a> {
+/// One finished request as a row of fixed-width cells: a request the log
+/// reports without a field — most Done lines carry no input tokens —
+/// never shifts the cells behind it. `ttft_limit` flags a stall: a TTFT
+/// past it wears warn where the rest stay muted.
+fn log_request_line<'a>(data: &UiData, r: &LogRequest, ttft_limit: Option<f64>) -> Line<'a> {
     let p = data.theme;
     let mut spans = vec![
         Span::styled(
@@ -1846,43 +2206,546 @@ fn log_request_line<'a>(data: &UiData, r: &LogRequest) -> Line<'a> {
             data.style(if r.retried { p.warn } else { p.ok }, false),
         ),
     ];
-    if let Some(input) = r.input {
-        let mut s = format!("in {}", formatters::tokens(Some(input as f64)));
-        if let Some(cached) = r.cached {
-            if cached > 0 {
-                s.push_str(&format!(
-                    " (cached {})",
-                    formatters::tokens(Some(cached as f64))
+    // A cell is its text padded to the column — blank at full width when
+    // the field is missing — so every column starts at one place on every
+    // row, whatever the log reported.
+    let mut cell = |text: String, width: usize, style: Style| {
+        spans.push(Span::styled(format!("{text:<width$}"), style));
+    };
+    // Input tokens and the cache reuse they bought: `in 93.2K` with the
+    // cached share beside it, `dedup` for the prompt's deduplicated
+    // tokens.
+    cell(
+        r.input
+            .map(|v| format!("in {}", formatters::tokens(Some(v as f64))))
+            .unwrap_or_default(),
+        9,
+        data.style(p.label, false),
+    );
+    let cached_text = match (r.input.filter(|v| *v > 0), r.cached) {
+        (Some(input), Some(cached)) => {
+            let frac = (cached as f64 / input as f64).clamp(0.0, 1.0);
+            format!("cached {}%", formatters::pct(Some(frac * 100.0), 0))
+        }
+        _ => String::new(),
+    };
+    cell(cached_text, 12, data.style(p.muted, false));
+    cell(
+        r.deduplicated
+            .map(|v| format!("dedup {}", formatters::tokens(Some(v as f64))))
+            .unwrap_or_default(),
+        12,
+        data.style(p.muted, false),
+    );
+    cell(
+        r.output
+            .map(|v| format!("out {}", formatters::tokens(Some(v as f64))))
+            .unwrap_or_default(),
+        10,
+        data.style(p.muted, false),
+    );
+    let (ttft_text, ttft_style) = match (r.ttft_seconds, ttft_limit) {
+        (Some(t), Some(limit)) if t > limit => (
+            format!("TTFT {}", formatters::seconds(Some(t))),
+            data.style(p.warn, false),
+        ),
+        (Some(t), _) => (
+            format!("TTFT {}", formatters::seconds(Some(t))),
+            data.style(p.muted, false),
+        ),
+        (None, _) => (String::new(), data.style(p.muted, false)),
+    };
+    cell(ttft_text, 12, ttft_style);
+    match r.tokens_per_second {
+        Some(tps) => cell(
+            format!("{:>6} tok/s", formatters::int(Some(tps))),
+            13,
+            data.style(p.accent, false),
+        ),
+        None => cell(String::new(), 13, data.style(p.muted, false)),
+    };
+    cell(
+        r.tokens_per_cycle
+            .map(|v| format!("{v:.1} cyc"))
+            .unwrap_or_default(),
+        10,
+        data.style(p.muted, false),
+    );
+    cell(
+        r.estimated_seconds()
+            .map(|s| format!("took {}", formatters::duration(s)))
+            .unwrap_or_default(),
+        12,
+        data.style(p.muted, false),
+    );
+    Line::from(spans)
+}
+
+/// One line cut to `w` columns with a trailing ellipsis: a request row
+/// stays a single row at narrow widths instead of wrapping into two.
+fn ellipsize_line(line: &mut Line<'_>, w: usize) {
+    let total: usize = line.iter().map(|s| s.width()).sum();
+    if total <= w {
+        return;
+    }
+    let mut kept: Vec<Span> = Vec::new();
+    let mut used = 0usize;
+    for span in std::mem::take(&mut line.spans) {
+        let width = span.width();
+        if used + width <= w.saturating_sub(1) {
+            used += width;
+            kept.push(span);
+        } else {
+            let room = w.saturating_sub(1).saturating_sub(used);
+            let style = span.style;
+            if room > 0 {
+                kept.push(Span::styled(
+                    span.content.chars().take(room).collect::<String>(),
+                    style,
                 ));
             }
+            kept.push(Span::styled("…".to_string(), style));
+            break;
         }
-        spans.push(Span::raw(s));
     }
-    if let Some(output) = r.output {
-        spans.push(Span::styled(
-            format!(" · out {}", formatters::tokens(Some(output as f64))),
+    line.spans = kept;
+}
+
+/// The selected row: reversed on top of its own styling, so the eye lands
+/// on it without a second color meaning.
+fn mark_selected(line: &mut Line<'_>) {
+    for span in &mut line.spans {
+        span.style = span.style.add_modifier(Modifier::REVERSED | Modifier::BOLD);
+    }
+}
+
+// MARK: - Events & agents (focus 3)
+
+/// The events pane: the server log's notable lines as a timeline, newest
+/// first, `j`/`k` scrolling it when the pane is focused — and under it
+/// the AGENTS block: every harness configuration this TUI checks, which
+/// is collected every tick and otherwise never drawn.
+fn render_events(frame: &mut Frame, data: &UiData, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let p = data.theme;
+    let w = area.width as usize;
+    let events = &data.snap.log_events;
+    let agents = &data.snap.harness_states;
+
+    // The AGENTS block below the timeline.
+    let mut agent_lines: Vec<Line> = Vec::new();
+    if !agents.is_empty() {
+        agent_lines.push(Line::from(Span::styled(
+            "AGENTS",
+            data.style(p.label, true),
+        )));
+        for (id, name, state) in agents {
+            let label = if name.is_empty() {
+                id.as_str()
+            } else {
+                name.as_str()
+            };
+            let url_room = w.saturating_sub(16);
+            let (text, style) = match state {
+                HarnessConfigState::Connected => ("connected".to_string(), data.style(p.ok, false)),
+                HarnessConfigState::Elsewhere(url) => (
+                    format!("→ {}", ellipsize(url, url_room)),
+                    data.style(p.warn, false),
+                ),
+                HarnessConfigState::NotConfigured => {
+                    ("not configured".to_string(), data.style(p.muted, false))
+                }
+                HarnessConfigState::Unreadable(why) => (
+                    format!("unreadable: {}", ellipsize(why, url_room)),
+                    data.style(p.warn, false),
+                ),
+            };
+            agent_lines.push(Line::from(vec![
+                Span::styled(format!("  {label:<12}"), data.style(p.label, false)),
+                Span::styled(text, style),
+            ]));
+        }
+    }
+    // Both areas stay inside the pane: the agents block may not fit on a
+    // short terminal, and a rect past the frame would not draw at all.
+    let agents_h = (agent_lines.len() as u16).min(area.height);
+    let events_area = Rect {
+        height: area.height.saturating_sub(agents_h),
+        ..area
+    };
+    let agents_area = Rect {
+        y: area.y + events_area.height,
+        height: agents_h,
+        ..area
+    };
+
+    // The timeline itself.
+    let mut title = vec![
+        Span::styled("EVENTS", data.style(p.label, true)),
+        Span::styled(format!("  {}", events.len()), data.style(p.muted, false)),
+    ];
+    let scroll = data.view.events_scroll.min(events.len());
+    if scroll > 0 {
+        title.push(Span::styled(
+            format!("  ↑ {scroll} newer"),
             data.style(p.muted, false),
         ));
     }
-    if let Some(ttft) = r.ttft_seconds {
-        spans.push(Span::styled(
-            format!(" · TTFT {}", formatters::seconds(Some(ttft))),
+    let mut lines = vec![Line::from(title)];
+    let body = events_area.height.saturating_sub(1) as usize;
+    if events.is_empty() {
+        lines.push(Line::from(Span::styled(
+            if data.snap.log_path.is_none() {
+                "  no server log; events appear when splash writes one"
+            } else {
+                "  no events yet"
+            },
             data.style(p.muted, false),
+        )));
+    } else {
+        // One row reserved for the "older" indicator when the timeline
+        // continues below the fold.
+        let mut visible = body;
+        if events.len().saturating_sub(scroll) > visible && visible > 0 {
+            visible -= 1;
+        }
+        for ev in events.iter().skip(scroll).take(visible) {
+            lines.push(event_line(data, ev, w));
+        }
+        let older = events.len().saturating_sub(scroll + visible);
+        if older > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("  ↓ {older} older"),
+                data.style(p.muted, false),
+            )));
+        }
+    }
+    if events_area.height > 0 && events_area.width > 0 {
+        frame.render_widget(Paragraph::new(lines), events_area);
+    }
+    if agents_area.height > 0 && agents_area.width > 0 {
+        frame.render_widget(Paragraph::new(agent_lines), agents_area);
+    }
+}
+
+/// One timeline row: the clock, then the event's text wearing its kind's
+/// color — a thermal change by how it moved, Ready green, weight loads
+/// and loading neutral.
+fn event_line<'a>(data: &UiData, ev: &LogEvent, w: usize) -> Line<'a> {
+    let p = data.theme;
+    let color = match ev.kind.as_str() {
+        "ready" => p.ok,
+        "weights" | "loading" => p.label,
+        "thermal" => {
+            let lower = ev.text.to_lowercase();
+            // The state the line ends on: "thermal nominal → fair" ends
+            // on "fair" — a worsening reads warn, a serious one crit.
+            let tail = ev
+                .text
+                .rsplit('→')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            if lower.contains("critical")
+                || lower.contains("serious")
+                || tail.contains("critical")
+                || tail.contains("serious")
+            {
+                p.crit
+            } else if tail.contains("fair") || (ev.text.contains('→') && !tail.contains("nominal"))
+            {
+                p.warn
+            } else {
+                p.ok
+            }
+        }
+        _ => p.muted,
+    };
+    Line::from(vec![
+        Span::styled(
+            format!("{:<8}  ", ev.clock.as_deref().unwrap_or("—")),
+            data.style(p.muted, false),
+        ),
+        Span::styled(
+            ellipsize(&ev.text, w.saturating_sub(10)),
+            data.style(color, false),
+        ),
+    ])
+}
+
+// MARK: - Storage & KV (focus 4)
+
+/// The KV column: pages by state, their bytes, and the recurrent state.
+fn storage_kv_lines<'a>(data: &UiData, doc: &StatusDoc) -> Vec<Vec<Span<'a>>> {
+    let p = data.theme;
+    let mut out = vec![vec![Span::styled("KV", data.style(p.label, true))]];
+    let dash = || "—".to_string();
+    let page = |v: Option<i64>| {
+        v.map(|n| formatters::int(Some(n as f64)))
+            .unwrap_or_else(dash)
+    };
+    if doc
+        .kv_pages_active()
+        .or(doc.kv_pages_cache())
+        .or(doc.kv_pages_free())
+        .is_some()
+    {
+        out.push(kv_spans(
+            data,
+            "pages",
+            &format!(
+                "act {} · cache {} · free {}",
+                page(doc.kv_pages_active()),
+                page(doc.kv_pages_cache()),
+                page(doc.kv_pages_free()),
+            ),
+            data.style(p.label, false),
         ));
     }
-    if let Some(tps) = r.tokens_per_second {
-        spans.push(Span::styled(
-            format!(" · {} tok/s", formatters::int(Some(tps))),
+    if let Some(pages) = doc.kv_pages_allocated() {
+        let bytes = doc
+            .kv_allocated_bytes()
+            .map(|b| format!(" · {}", formatters::bytes(Some(b))))
+            .unwrap_or_default();
+        out.push(kv_spans(
+            data,
+            "alloc",
+            &format!("{} pg{bytes}", formatters::int(Some(pages as f64))),
+            data.style(p.label, false),
+        ));
+    }
+    if let Some(v) = doc.kv_active_bytes() {
+        out.push(kv_spans(
+            data,
+            "active",
+            &formatters::bytes(Some(v)),
             data.style(p.accent, false),
         ));
     }
-    if let Some(secs) = r.estimated_seconds() {
-        spans.push(Span::styled(
-            format!(" · took {}", formatters::duration(secs)),
+    if let Some(v) = doc.kv_reclaimable_bytes() {
+        out.push(kv_spans(
+            data,
+            "reclaim",
+            &formatters::bytes(Some(v)),
             data.style(p.muted, false),
         ));
     }
-    Line::from(spans)
+    if let Some(bytes) = doc.state_bytes() {
+        let entries = doc
+            .state_entries()
+            .map(|n| format!(" · {} entries", formatters::int(Some(n as f64))))
+            .unwrap_or_default();
+        out.push(kv_spans(
+            data,
+            "state",
+            &format!("{}{entries}", formatters::bytes(Some(bytes))),
+            data.style(p.label, false),
+        ));
+    }
+    out
+}
+
+/// The SPILL column: what left KV for the SSD, the quota it lives under,
+/// and what bringing a page back costs.
+fn storage_spill_lines<'a>(data: &UiData, doc: &StatusDoc) -> Vec<Vec<Span<'a>>> {
+    let p = data.theme;
+    let mut out = vec![vec![Span::styled("SPILL", data.style(p.label, true))]];
+    if let Some(pages) = doc.kv_spill_pages_spilled() {
+        let bytes = doc
+            .kv_spill_spilled_bytes()
+            .map(|b| format!(" · {}", formatters::bytes(Some(b))))
+            .unwrap_or_default();
+        out.push(kv_spans(
+            data,
+            "spilled",
+            &format!("{} pg{bytes}", formatters::int(Some(pages as f64))),
+            data.style(p.label, false),
+        ));
+    }
+    if let (Some(committed), Some(limit)) = (
+        doc.kv_spill_quota_committed_bytes(),
+        doc.kv_spill_quota_active_limit_bytes(),
+    ) {
+        out.push(kv_spans(
+            data,
+            "quota",
+            &format!(
+                "{}/{}",
+                formatters::bytes(Some(committed)),
+                formatters::bytes(Some(limit))
+            ),
+            data.style(p.muted, false),
+        ));
+    }
+    if let Some(p95) = doc.kv_spill_restore_p95_ms() {
+        out.push(kv_spans(
+            data,
+            "restore",
+            &format!("p95 {}", formatters::ms(Some(p95))),
+            data.style(p.label, false),
+        ));
+    }
+    out
+}
+
+/// The SSD column: the day's and hour's writes against the write budget,
+/// the gate and its cost, checksum damage — and the cache and encode
+/// counters /status carries. `width` sizes the budget gauge.
+fn storage_ssd_lines<'a>(data: &UiData, doc: &StatusDoc, width: usize) -> Vec<Vec<Span<'a>>> {
+    let p = data.theme;
+    let mut out = vec![vec![Span::styled("SSD", data.style(p.label, true))]];
+    if let Some(v) = doc.disk_written_last_hour_bytes() {
+        out.push(kv_spans(
+            data,
+            "writes/h",
+            &formatters::bytes(Some(v)),
+            data.style(p.label, false),
+        ));
+    }
+    if let Some(v) = doc.disk_written_last_day_bytes() {
+        out.push(kv_spans(
+            data,
+            "writes/d",
+            &formatters::bytes(Some(v)),
+            data.style(p.label, false),
+        ));
+    }
+    // The write budget: the day's writes against it as a gauge; "none"
+    // while the server runs without one.
+    match doc.disk_write_budget_bytes().filter(|b| *b > 0.0) {
+        Some(budget) => {
+            if let Some(written) = doc.disk_written_last_day_bytes() {
+                let frac = (written / budget).clamp(0.0, 1.0);
+                let bar_w = width.saturating_sub(14).clamp(8, 48);
+                out.push(kv_spans(
+                    data,
+                    "budget",
+                    &formatters::bar(Some(frac), bar_w),
+                    data.style(data.level_color(frac), false),
+                ));
+            }
+        }
+        None => out.push(kv_spans(data, "budget", "none", data.style(p.muted, false))),
+    }
+    if doc.disk_writes_gated() {
+        out.push(kv_spans(data, "gated", "yes", data.style(p.crit, true)));
+    }
+    if let Some(deferred) = doc.disk_writes_deferred_ms() {
+        if deferred > 0.0 {
+            out.push(kv_spans(
+                data,
+                "deferred",
+                &formatters::ms(Some(deferred)),
+                data.style(p.warn, false),
+            ));
+        }
+    }
+    if let Some(failures) = doc.disk_checksum_failures() {
+        if failures > 0 {
+            out.push(kv_spans(
+                data,
+                "checksum",
+                &format!("{} failures", formatters::int(Some(failures as f64))),
+                data.style(p.crit, true),
+            ));
+        }
+    }
+    if let Some(entries) = doc.image_cache_entries() {
+        let size = doc
+            .image_cache_bytes()
+            .map(|b| formatters::bytes(Some(b)))
+            .unwrap_or_else(|| "—".to_string());
+        let budget = doc
+            .image_cache_budget_bytes()
+            .filter(|b| *b > 0.0)
+            .map(|b| format!("/{}", formatters::bytes(Some(b))))
+            .unwrap_or_default();
+        out.push(kv_spans(
+            data,
+            "image",
+            &format!("{} · {size}{budget}", formatters::int(Some(entries as f64))),
+            data.style(p.label, false),
+        ));
+    }
+    if let Some(v) = doc.image_encodes() {
+        out.push(kv_spans(
+            data,
+            "encodes",
+            &formatters::int(Some(v as f64)),
+            data.style(p.label, false),
+        ));
+    }
+    if let Some(entries) = doc.grammar_cache_entries() {
+        let hits = doc
+            .grammar_cache_hits()
+            .map(|v| formatters::int(Some(v as f64)))
+            .unwrap_or_else(|| "—".to_string());
+        let misses = doc
+            .grammar_cache_misses()
+            .map(|v| formatters::int(Some(v as f64)))
+            .unwrap_or_else(|| "—".to_string());
+        out.push(kv_spans(
+            data,
+            "grammar",
+            &format!(
+                "{} · {hits}/{misses}",
+                formatters::int(Some(entries as f64))
+            ),
+            data.style(p.label, false),
+        ));
+    }
+    if let Some(v) = doc.draft_context_resets() {
+        out.push(kv_spans(
+            data,
+            "draft",
+            &format!("{} resets", formatters::int(Some(v as f64))),
+            data.style(p.label, false),
+        ));
+    }
+    out
+}
+
+/// The storage & KV pane: KV pages and bytes, the spill counters, the
+/// SSD write budget with its gate and damage, and the cache/encode
+/// counters. Three columns on a wide terminal like the server grid, one
+/// column when narrow.
+fn render_storage(frame: &mut Frame, data: &UiData, area: Rect) {
+    let Some(doc) = &data.snap.status else {
+        return;
+    };
+    let w = area.width as usize;
+    if w >= 104 {
+        let col_width = ((w.saturating_sub(8)) / 3).max(24);
+        let kv = storage_kv_lines(data, doc);
+        let spill = storage_spill_lines(data, doc);
+        let ssd = storage_ssd_lines(data, doc, col_width);
+        let chosen = vec![&kv, &spill, &ssd];
+        // The grid holds while no row outgrows the column: widen when the
+        // widened grid still fits, else stack the sections.
+        let widest = chosen
+            .iter()
+            .flat_map(|c| c.iter())
+            .map(|s| s.iter().map(|sp| sp.width()).sum::<usize>())
+            .max()
+            .unwrap_or(0);
+        let col_width = col_width.max(widest + 2);
+        if 3 * col_width + 8 <= w {
+            frame.render_widget(Paragraph::new(grid_rows(&chosen, col_width)), area);
+            return;
+        }
+    }
+    let mut lines: Vec<Line> = Vec::new();
+    for section in [
+        storage_kv_lines(data, doc),
+        storage_spill_lines(data, doc),
+        storage_ssd_lines(data, doc, w),
+    ] {
+        lines.extend(section.into_iter().map(Line::from));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 // MARK: - System & footer
@@ -2189,17 +3052,42 @@ fn render_footer(frame: &mut Frame, data: &UiData, area: Rect) {
     let mut spans: Vec<Span> = Vec::new();
     let w = area.width as usize;
     // Key hints have priority tiers: the escape hatch and refresh stay,
-    // the rest live in the help overlay.
-    let keys: Vec<(&str, &str)> = if w >= 100 {
-        vec![
+    // the rest live in the help overlay. A focused pane trades the global
+    // hints for the keys that drive it; the panes hint only where the
+    // right-hand status has room to survive beside it.
+    let keys: Vec<(&str, &str)> = match data.focus {
+        0 if w >= 112 => vec![
+            ("q", "quit"),
+            ("r", "refresh"),
+            ("t", "theme"),
+            ("tab", "graph"),
+            ("1-4", "panes"),
+            ("?", "help"),
+        ],
+        0 if w >= 100 => vec![
             ("q", "quit"),
             ("r", "refresh"),
             ("t", "theme"),
             ("tab", "graph"),
             ("?", "help"),
-        ]
-    } else {
-        vec![("q", "quit"), ("r", "refresh"), ("?", "help")]
+        ],
+        0 => vec![("q", "quit"), ("r", "refresh"), ("?", "help")],
+        2 if w >= 100 => vec![
+            ("j k", "move"),
+            ("Enter", "details"),
+            ("0", "back"),
+            ("q", "quit"),
+            ("?", "help"),
+        ],
+        2 => vec![("j/k", "move"), ("0", "back"), ("?", "help")],
+        3 if w >= 100 => vec![
+            ("j k", "scroll"),
+            ("0", "back"),
+            ("q", "quit"),
+            ("?", "help"),
+        ],
+        3 => vec![("j/k", "scroll"), ("0", "back"), ("?", "help")],
+        _ => vec![("0", "back"), ("q", "quit"), ("?", "help")],
     };
     for (key, action) in keys {
         spans.push(Span::styled(key, data.style(p.accent, true)));
@@ -2326,13 +3214,18 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
         ("t", "cycle theme (default → dracula → light)"),
         ("Tab / ⇧Tab", "pick the history graph shown"),
         ("click", "select a history tab"),
-        ("1 / 2", "focus the server / requests pane"),
+        (
+            "1 / 2 / 3 / 4",
+            "focus server / requests / events / storage",
+        ),
+        ("j / k · ↑ / ↓", "move the request selection; scroll events"),
+        ("Enter", "the selected request's detail"),
         ("0", "show every panel again"),
         ("?", "this help"),
-        ("Esc", "close this help"),
+        ("Esc", "close help or the detail"),
     ] {
         lines.push(Line::from(vec![
-            Span::styled(format!("  {key:<8}"), data.style(p.accent, true)),
+            Span::styled(format!("  {key:<14}"), data.style(p.accent, true)),
             Span::raw(action),
         ]));
     }
@@ -2340,23 +3233,18 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
     for paragraph in [
         "splash-btop watches the local Splash harness: the server",
         "(/status) — throughput, scheduler, memory, cache, and the",
-        "server's own health counters. Read-only — it never changes",
-        "your server or harness configuration.",
+        "server's own counters. Read-only: it never changes your",
+        "server or harness configuration.",
         "",
-        "History tabs: DECODE/PREFILL are the live batch speed while the",
-        "phase runs (the server block shows averages);",
-        "TTFT/ITL are ms; QUEUE is depth; MEM is charged Metal memory;",
-        "newest sample sits at the right edge of the chart. The head",
-        "line labels the selected metric, its stats, the window and",
-        "the scale the bars draw against.",
+        "Focus: 1 server · 2 requests · 3 events · 4 storage. In the",
+        "requests pane j/k select a request and Enter opens its",
+        "detail; in events j/k scroll. The history chart's tabs pick",
+        "the metric the gauges and chart show.",
         "",
-        "Color bands (gauges, bars and the chart): load green under",
-        "60%, yellow 60–84%, red from 85%; speed green from 50 tok/s,",
-        "orange from 20, red below; hit rate green from 90%, orange",
-        "from 50%. TTFT is time to first token, ITL inter-token latency.",
-        "",
-        "discovery: --port, $SPLASH_PORT, splash's serve-<port>.json",
-        "records, running splash server processes, then common ports.",
+        "Color bands: load green under 60%, yellow 60–84%, red from",
+        "85%; speed green from 50 tok/s, orange from 20, red below;",
+        "hit rate green from 90%, orange from 50%. TTFT is time to",
+        "first token, ITL inter-token latency.",
     ] {
         lines.push(Line::from(Span::styled(
             format!("  {paragraph}"),
@@ -3703,5 +4591,511 @@ mod tests {
             !content.contains("no server log"),
             "the finished note yielded to the ledger: {content:?}"
         );
+    }
+
+    /// A UiData for the pane tests: the caller picks focus, view state
+    /// and whether colors matter to what it checks.
+    fn pane_data<'a>(snap: &'a Snapshot, focus: u8, view: ViewState, color: bool) -> UiData<'a> {
+        UiData {
+            snap,
+            theme: &THEMES[0],
+            color,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: vec![],
+            history_tab: 0,
+            focus,
+            view,
+        }
+    }
+
+    /// The events pane (focus 3): the timeline newest-first with the kind
+    /// colors — a worsened thermal reads warn, a serious one crit, Ready
+    /// ok — the AGENTS block under it, and j/k scrolling past the newest.
+    #[test]
+    fn test_events_pane_timeline_and_agents() {
+        let snap = Snapshot {
+            port: Some(8000),
+            log_path: Some(std::path::PathBuf::from("/tmp/server.log")),
+            log_events: vec![
+                LogEvent {
+                    kind: "thermal".into(),
+                    text: "thermal nominal → fair".into(),
+                    clock: Some("13:59:21".into()),
+                },
+                LogEvent {
+                    kind: "thermal".into(),
+                    text: "thermal fair → serious".into(),
+                    clock: Some("13:58:00".into()),
+                },
+                LogEvent {
+                    kind: "ready".into(),
+                    text: "Ready · model · context 1024K".into(),
+                    clock: Some("13:57:32".into()),
+                },
+            ],
+            harness_states: vec![
+                ("omp".into(), "omp".into(), HarnessConfigState::Connected),
+                (
+                    "pi".into(),
+                    "pi".into(),
+                    HarnessConfigState::Elsewhere("http://127.0.0.1:8081/v1".into()),
+                ),
+                (
+                    "claude".into(),
+                    "Claude Code".into(),
+                    HarnessConfigState::NotConfigured,
+                ),
+            ],
+            ..Default::default()
+        };
+        let data = pane_data(&snap, 3, ViewState::default(), true);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
+        term.draw(|frame| render_events(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let row = |y: u16| -> String { (0..100).map(|x| buffer[(x, y)].symbol()).collect() };
+        let content = (0..20u16).map(row).collect::<Vec<_>>().join("\n");
+        assert!(content.contains("EVENTS"), "{content:?}");
+        assert!(content.contains("thermal nominal → fair"), "{content:?}");
+        assert!(content.contains("13:59:21"), "{content:?}");
+        assert!(content.contains("AGENTS"), "{content:?}");
+        assert!(content.contains("Claude Code"), "{content:?}");
+        assert!(content.contains("http://127.0.0.1:8081/v1"), "{content:?}");
+        // The kind colors: the text starts two columns past the clock
+        // (column 10). The worsened thermal is warn, the serious one
+        // crit, Ready ok.
+        let row_of = |needle: &str| {
+            (0..20u16)
+                .find(|y| row(*y).contains(needle))
+                .unwrap_or_else(|| panic!("{needle} missing"))
+        };
+        assert_eq!(
+            buffer[(10, row_of("thermal nominal → fair"))].fg,
+            THEMES[0].warn
+        );
+        assert_eq!(
+            buffer[(10, row_of("thermal fair → serious"))].fg,
+            THEMES[0].crit
+        );
+        assert_eq!(buffer[(10, row_of("Ready · model"))].fg, THEMES[0].ok);
+        // Scrolled: the newest event steps aside and the title says how
+        // many sit above the fold.
+        let data = pane_data(
+            &snap,
+            3,
+            ViewState {
+                events_scroll: 1,
+                ..Default::default()
+            },
+            true,
+        );
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
+        term.draw(|frame| render_events(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let content = (0..20u16)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!content.contains("13:59:21"), "the newest scrolled away");
+        assert!(content.contains("13:58:00"), "{content:?}");
+        assert!(content.contains("↑ 1 newer"), "{content:?}");
+    }
+
+    /// Finished rows are fixed-width cells: a request the log reports
+    /// without input or output tokens never shifts the cells behind it,
+    /// and the cache reuse reads as a percent of the input.
+    #[test]
+    fn test_finished_rows_stay_aligned_with_missing_fields() {
+        let finished = vec![
+            LogRequest {
+                request_id: Some(4),
+                is_started: false,
+                clock: Some("14:01:29".into()),
+                input: Some(93_200),
+                cached: Some(56_852),
+                deduplicated: Some(384),
+                output: Some(381),
+                ttft_seconds: Some(2.7),
+                tokens_per_second: Some(90.7),
+                tokens_per_cycle: Some(3.1),
+                retried: false,
+            },
+            LogRequest {
+                request_id: Some(3),
+                is_started: false,
+                clock: Some("14:01:22".into()),
+                input: None,
+                cached: None,
+                deduplicated: Some(512),
+                output: None,
+                ttft_seconds: Some(1.2),
+                tokens_per_second: Some(70.0),
+                tokens_per_cycle: Some(2.6),
+                retried: false,
+            },
+        ];
+        let snap = Snapshot {
+            port: Some(8000),
+            log_path: Some(std::path::PathBuf::from("/tmp/server.log")),
+            log_finished: finished,
+            ..Default::default()
+        };
+        let data = pane_data(&snap, 2, ViewState::default(), false);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 12)).unwrap();
+        term.draw(|frame| render_requests(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let row = |y: u16| -> String { (0..120).map(|x| buffer[(x, y)].symbol()).collect() };
+        let find = |needle: &str| {
+            (0..12u16)
+                .find(|y| row(*y).contains(needle))
+                .unwrap_or_else(|| panic!("{needle} missing"))
+        };
+        let row4 = row(find("#4"));
+        let row3 = row(find("#3"));
+        // The cache reuse: 56,852 of 93,200 reads 61%.
+        assert!(row4.contains("in 93.2K"), "{row4:?}");
+        assert!(row4.contains("cached 61%"), "{row4:?}");
+        // #3 lacks in/out: the cells behind them hold their columns.
+        for col in ["dedup", "TTFT", "tok/s", "cyc", "took"] {
+            let c4 = row4
+                .find(col)
+                .unwrap_or_else(|| panic!("{col} on #4: {row4:?}"));
+            let c3 = row3
+                .find(col)
+                .unwrap_or_else(|| panic!("{col} on #3: {row3:?}"));
+            assert_eq!(c4, c3, "{col} column shifts between rows");
+        }
+    }
+
+    /// A TTFT past three times the visible rows' median — and over ten
+    /// seconds — is a stall: that row's TTFT wears warn where the rest
+    /// stay muted.
+    #[test]
+    fn test_outlier_ttft_flagged() {
+        let row = |id: i64, ttft: f64| LogRequest {
+            request_id: Some(id),
+            is_started: false,
+            clock: None,
+            output: Some(100),
+            ttft_seconds: Some(ttft),
+            tokens_per_second: Some(100.0),
+            ..Default::default()
+        };
+        let snap = Snapshot {
+            port: Some(8000),
+            log_path: Some(std::path::PathBuf::from("/tmp/server.log")),
+            log_finished: vec![row(2, 158.6), row(1, 1.2), row(0, 0.9)],
+            ..Default::default()
+        };
+        let data = pane_data(&snap, 2, ViewState::default(), true);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 10)).unwrap();
+        term.draw(|frame| render_requests(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let row_text = |y: u16| -> String { (0..120).map(|x| buffer[(x, y)].symbol()).collect() };
+        let find = |needle: &str| {
+            (0..10u16)
+                .find(|y| row_text(*y).contains(needle))
+                .unwrap_or_else(|| panic!("{needle} missing"))
+        };
+        // The median of [0.9, 1.2, 158.6] is 1.2 → the limit is 10 s.
+        let outlier = find("158.6s");
+        let quiet = find("1.2s");
+        let ttft_x = |y: u16| row_text(y).find("TTFT").expect("TTFT cell") as u16;
+        assert_eq!(buffer[(ttft_x(outlier), outlier)].fg, THEMES[0].warn);
+        assert_eq!(buffer[(ttft_x(quiet), quiet)].fg, THEMES[0].muted);
+    }
+
+    /// The admission row exists only with a backlog: it explains memory
+    /// versus slots, the oldest wait, and the stall/held flags — and
+    /// pushes no other row out when no backlog is reported.
+    #[test]
+    fn test_admission_row_only_with_backlog() {
+        let snap = Snapshot::default();
+        let data = pane_data(&snap, 0, ViewState::default(), false);
+        let quiet =
+            StatusDoc::parse(br#"{"scheduler":{"queued":0,"prefilling":0,"decoding":0}}"#).unwrap();
+        let rows = scheduler_lines(&data, &quiet, 12, 80);
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.iter().any(|s| s.content.contains("admission"))),
+            "no backlog, no admission row"
+        );
+        let backlog = StatusDoc::parse(
+            br#"{"admission":{"waiting":2,"waiting_memory":1,"waiting_concurrency":1,
+                 "oldest_wait_ms":3200,"stalled_wait_ms":1500,"held_behind_refusal":1}}"#,
+        )
+        .unwrap();
+        let rows = scheduler_lines(&data, &backlog, 12, 80);
+        let row = rows
+            .iter()
+            .find(|r| r.iter().any(|s| s.content.contains("admission")))
+            .expect("admission row");
+        let text: String = row.iter().flat_map(|s| s.content.chars()).collect();
+        assert!(text.contains("mem 1 · slots 1 · oldest 3.2 s"), "{text:?}");
+        assert!(text.contains("stalled 1.5 s"), "{text:?}");
+        assert!(text.contains("held 1"), "{text:?}");
+    }
+
+    /// The storage pane: three columns side by side on a wide terminal,
+    /// one column when narrow — the same rows either way.
+    #[test]
+    fn test_storage_pane_columns() {
+        let doc = StatusDoc::parse(
+            br#"{"kv":{"pages_active":10,"pages_cache":20,"pages_free":5,
+                       "active_bytes":1073741824,"reclaimable_bytes":536870912},
+                 "kv_spill":{"pages":{"spilled":2,"spilled_bytes":1073741824},
+                             "quota":{"committed_bytes":536870912,
+                                      "active_limit_bytes":10737418240},
+                             "restores":{"ms":{"p95":12.5}}},
+                 "disk":{"written_last_hour_bytes":107374182,
+                         "written_last_day_bytes":1073741824,
+                         "write_budget_bytes":21474836480,"writes_deferred_ms":85.4,
+                         "damage":{"checksum_failures":2}},
+                 "image_cache":{"entries":3,"bytes":268435456,"budget_bytes":536870912},
+                 "images":{"encodes":7},
+                 "grammar_cache":{"entries":2,"hits":5,"misses":1},
+                 "draft_context":{"resets":4}}"#,
+        )
+        .unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            ..Default::default()
+        };
+        // Wide: KV, SPILL and SSD share one row.
+        let data = pane_data(&snap, 4, ViewState::default(), false);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(150, 16)).unwrap();
+        term.draw(|frame| render_storage(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let row = |y: u16| -> String { (0..150).map(|x| buffer[(x, y)].symbol()).collect() };
+        let top = row(0);
+        let (kv_x, spill_x, ssd_x) = (
+            top.find("KV").expect("KV column"),
+            top.find("SPILL").expect("SPILL column"),
+            top.find("SSD").expect("SSD column"),
+        );
+        assert!(kv_x < spill_x && spill_x < ssd_x, "{top:?}");
+        let content: String = (0..16u16).map(row).collect::<Vec<_>>().join("\n");
+        for needle in [
+            "act 10 · cache 20 · free 5",
+            "p95 12.5 ms",
+            "2 failures",
+            "4 resets",
+            "0.1 GiB",
+            "budget",
+        ] {
+            assert!(content.contains(needle), "{needle} missing: {content:?}");
+        }
+        // Narrow: one column — the sections stack.
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 30)).unwrap();
+        term.draw(|frame| render_storage(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let row = |y: u16| -> String { (0..60).map(|x| buffer[(x, y)].symbol()).collect() };
+        let y_of = |needle: &str| {
+            (0..30u16)
+                .find(|y| row(*y).contains(needle))
+                .unwrap_or_else(|| panic!("{needle} missing"))
+        };
+        let (kv_y, spill_y, ssd_y) = (y_of("KV"), y_of("SPILL"), y_of("SSD"));
+        assert!(
+            kv_y < spill_y && spill_y < ssd_y,
+            "the sections stack when narrow"
+        );
+        let content: String = (0..30u16).map(row).collect::<Vec<_>>().join("\n");
+        assert!(content.contains("4 resets"), "{content:?}");
+    }
+
+    /// The detail overlay (focus 2, Enter): every field the server and
+    /// the log carry for the selected request, merged in one block.
+    #[test]
+    fn test_request_detail_overlay() {
+        let doc = StatusDoc::parse(
+            br#"{"maximum_context_tokens":1048576,
+                 "active_requests":[{"id":53,"phase":"decode","priority":"high",
+                   "prompt_tokens":43258,"prompt_processed":43258,
+                   "generated_tokens":5737,"max_new_tokens":32768,
+                   "kv_mode":"resident","age_ms":60371.5}]}"#,
+        )
+        .unwrap();
+        let snap = Snapshot {
+            port: Some(8000),
+            status: Some(doc),
+            log_path: Some(std::path::PathBuf::from("/tmp/server.log")),
+            log_finished: vec![LogRequest {
+                request_id: Some(53),
+                is_started: false,
+                clock: Some("14:01:31".into()),
+                input: Some(43258),
+                cached: Some(224),
+                output: Some(5737),
+                ttft_seconds: Some(1.2),
+                tokens_per_second: Some(90.7),
+                tokens_per_cycle: Some(3.1),
+                retried: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let data = pane_data(
+            &snap,
+            2,
+            ViewState {
+                request_selected: Some(53),
+                request_detail: true,
+                ..Default::default()
+            },
+            false,
+        );
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        term.draw(|frame| render(frame, &data)).unwrap();
+        let buffer = term.backend().buffer().clone();
+        let content = buffer_text(&buffer, 100, 30);
+        assert!(
+            content.contains("request #53"),
+            "the block is titled: {content:?}"
+        );
+        for needle in [
+            "phase",
+            "decode",
+            "priority",
+            "high",
+            "resident",
+            "43.3K/43.3K", // prompt processed/total
+            "5.7K/32.8K",  // generated/max
+            "age",
+            "14:01:31",
+            "TTFT",
+            "1.2s",
+            "90.7",
+            "3.1",
+            "retried",
+            "yes",
+        ] {
+            assert!(content.contains(needle), "{needle} missing: {content:?}");
+        }
+        // The prompt gauge drew under the prompt row.
+        assert!(
+            content.contains('█') || content.contains('░'),
+            "{content:?}"
+        );
+    }
+
+    /// The selection is an id, not a row: a newly finished request
+    /// arriving above the selection never moves the highlight.
+    #[test]
+    fn test_selection_survives_new_finished_request() {
+        let req = |id: i64| LogRequest {
+            request_id: Some(id),
+            is_started: false,
+            clock: Some("14:00:00".into()),
+            output: Some(10),
+            ttft_seconds: Some(1.0),
+            ..Default::default()
+        };
+        let before = Snapshot {
+            port: Some(8000),
+            log_path: Some(std::path::PathBuf::from("/tmp/server.log")),
+            log_finished: vec![req(4), req(3)],
+            ..Default::default()
+        };
+        let after = Snapshot {
+            port: Some(8000),
+            log_path: Some(std::path::PathBuf::from("/tmp/server.log")),
+            // #5 arrives newest; #3 slid one row down.
+            log_finished: vec![req(5), req(4), req(3)],
+            ..Default::default()
+        };
+        let view = ViewState {
+            request_selected: Some(3),
+            ..Default::default()
+        };
+        let highlighted = |buffer: &ratatui::buffer::Buffer, id: i64| -> bool {
+            let row = |y: u16| -> String { (0..120).map(|x| buffer[(x, y)].symbol()).collect() };
+            let y = (0..12u16)
+                .find(|y| row(*y).contains(format!("#{id}").as_str()))
+                .unwrap_or_else(|| panic!("#{id} missing"));
+            (0..120).any(|x| buffer[(x, y)].modifier.contains(Modifier::REVERSED))
+        };
+        let data = pane_data(&before, 2, view.clone(), false);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 12)).unwrap();
+        term.draw(|frame| render_requests(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        assert!(highlighted(&buffer, 3), "#3 is the selected row");
+        assert!(!highlighted(&buffer, 4), "only the selection is reversed");
+        let data = pane_data(&after, 2, view, false);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 12)).unwrap();
+        term.draw(|frame| render_requests(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        assert!(
+            highlighted(&buffer, 3),
+            "the new arrival did not move the mark"
+        );
+        assert!(!highlighted(&buffer, 5), "the new arrival is not selected");
+    }
+
+    /// Nothing panics at the smallest size, in any pane or view state —
+    /// the frame degrades, it never crashes.
+    #[test]
+    fn test_tiny_terminal_never_panics() {
+        let doc = StatusDoc::parse(
+            br#"{"maximum_context_tokens":1048576,
+                 "active_requests":[{"id":53,"phase":"decode","priority":"normal",
+                   "prompt_tokens":100,"prompt_processed":100,"generated_tokens":5,
+                   "max_new_tokens":1000,"kv_mode":"resident","age_ms":1000}],
+                 "admission":{"waiting":1,"waiting_memory":1,"oldest_wait_ms":500},
+                 "kv":{"pages_active":1},"disk":{"written_last_day_bytes":1000},
+                 "memory_governor":{"charged_bytes":10,"limit_bytes":100}}"#,
+        )
+        .unwrap();
+        let snap = Snapshot {
+            port: Some(8000),
+            status: Some(doc),
+            log_path: Some(std::path::PathBuf::from("/tmp/server.log")),
+            log_events: vec![LogEvent {
+                kind: "thermal".into(),
+                text: "thermal nominal → fair".into(),
+                clock: Some("13:59:21".into()),
+            }],
+            harness_states: vec![("omp".into(), "omp".into(), HarnessConfigState::Connected)],
+            log_finished: vec![LogRequest {
+                request_id: Some(53),
+                is_started: false,
+                clock: None,
+                output: Some(5),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (width, height) in [(20, 5), (80, 24), (100, 24), (120, 30), (160, 48)] {
+            for focus in 0..=4u8 {
+                for view in [
+                    ViewState::default(),
+                    ViewState {
+                        request_selected: Some(53),
+                        request_detail: true,
+                        events_scroll: 99,
+                    },
+                ] {
+                    let data = pane_data(&snap, focus, view, false);
+                    let mut term =
+                        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                            .unwrap();
+                    term.draw(|frame| render(frame, &data)).unwrap();
+                }
+            }
+        }
     }
 }

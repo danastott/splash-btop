@@ -85,9 +85,11 @@ splash-btop --no-color
 | `r` | refresh now |
 | `t` | cycle theme (saved to the config) |
 | `Tab` / `Shift-Tab` | pick which history graph the bars show |
-| `1` / `2` | focus the server / requests pane |
-| `0` | back to every panel |
-| `?` / `Esc` | help |
+| `1` / `2` / `3` / `4` | focus the server / requests / events / storage pane |
+| `j` / `k` (or ↑ / ↓) | move the request selection; scroll the events timeline |
+| `Enter` | the selected request's detail (requests pane) |
+| `0` | back to every panel (clears the selection) |
+| `?` / `Esc` | help; Esc also closes the detail |
 
 ### Panels
 
@@ -110,8 +112,20 @@ splash-btop --no-color
   adds the engine's GPU time share (Energy Mode) and strict-thinking
   mode; the panel shows each while it differs from the default.
 - **Requests** — live in-flight requests from `/status` (tokens, phase,
-  age), finished requests from the server log when one exists, and the
-  lifetime counters.
+  context fill, age), finished requests from the server log when one
+  exists — input tokens, cache reuse, output, TTFT, tok/s and tokens per
+  cycle in aligned columns, a stalled TTFT flagged in warn — and the
+  lifetime counters. `2` focuses the pane; `j`/`k` select a request and
+  `Enter` opens every field the server and the log carry for it.
+- **Events** — the server log's notable lines (thermal changes, Ready,
+  weight loads) as a timeline, newest first, `j`/`k` scrolling it when
+  focused — and the AGENTS block: every harness configuration this TUI
+  checks, whether it points at this server, another URL, or nothing at
+  all.
+- **Storage & KV** — KV pages by state with their bytes, the spill
+  counters (spilled pages, quota, restore p95), the SSD write budget
+  gauge with its gate, deferred time and checksum damage, and the
+  image/grammar/draft counters.
 - **System** — the current values in a 2-row × 3-col table: DECODE and
   PREFILL tok/s (live batch speed while the phase runs), GPU and CPU,
   RAM and cache hit rate, each column pairing two metrics, each with a
