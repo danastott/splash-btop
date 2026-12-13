@@ -104,6 +104,13 @@ pub struct SeriesView {
 /// The series the HISTORY strip tabs through, in order.
 pub const HISTORY_SERIES: usize = 10;
 
+/// The tab labels in [HISTORY_SERIES] order — the single source the
+/// chart's tabs and mouse hit-testing both read, so a click on a drawn
+/// tab selects exactly that series.
+pub const HISTORY_LABELS: [&str; HISTORY_SERIES] = [
+    "DECODE", "PREFILL", "GPU", "CPU", "RAM", "CACHE", "TTFT", "ITL", "QUEUE", "MEM",
+];
+
 impl UiData<'_> {
     fn style(&self, fg: Color, bold: bool) -> Style {
         let mut s = Style::default().fg(fg);
@@ -153,22 +160,43 @@ impl UiData<'_> {
 
 /// Renders one frame.
 pub fn render(frame: &mut Frame, data: &UiData) {
+    let _ = render_capture(frame, data);
+}
+
+/// Like [render], but returns the HISTORY head line's rect whenever the
+/// tab strip is on screen. Mouse clicks are hit-tested against exactly
+/// these coordinates — the ones the chart was actually drawn with — so
+/// the hit logic carries no hardcoded screen positions and works at
+/// every dashboard and fallback size. None when no tabs are visible
+/// (help, not-found, a focus pane, or a terminal too small to draw).
+pub fn render_capture(frame: &mut Frame, data: &UiData) -> Option<Rect> {
     let area = frame.area();
     if area.width < 20 || area.height < 4 {
-        return; // too small to draw anything meaningful
+        return None; // too small to draw anything meaningful
     }
     if data.help {
         render_help(frame, data, area);
+        None
     } else if data.snap.port.is_none() {
         render_not_found(frame, data, area);
+        None
     } else {
-        render_main(frame, data, area);
+        let rect = render_main(frame, data, area);
+        // render_history draws no tabs when the history is empty (its
+        // area is always tall enough in these modes), so the
+        // dashboard/fallback rect would otherwise be a phantom click
+        // target.
+        if data.history.is_empty() {
+            None
+        } else {
+            rect
+        }
     }
 }
 
 // MARK: - Main frame
 
-fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
+fn render_main(frame: &mut Frame, data: &UiData, area: Rect) -> Option<Rect> {
     // Focus mode (1/2/3): one pane at a time; header and footer stay.
     if data.focus != 0 {
         render_header(frame, data, Rect { height: 2, ..area });
@@ -191,15 +219,14 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
                 ..area
             },
         );
-        return;
+        return None;
     }
     // The dashboard: live gauges stacked upper left, the big history chart
     // to their right, and the text metrics in a grid across the bottom.
     // Below this width/height the single-column fallback keeps things
     // readable instead of squeezing the grid.
     if area.width >= 104 && area.height >= 26 {
-        render_dashboard(frame, data, area);
-        return;
+        return render_dashboard(frame, data, area);
     }
 
     // Section heights. Widgets clip to their area anyway; these only drive
@@ -241,6 +268,8 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
         /// Height kept when the full height does not fit: panels that
         /// degrade to a summary row instead of vanishing.
         fallback: usize,
+        /// Set when the panel was kept at its fallback height.
+        degraded: bool,
     }
     let mut sections = vec![
         Section {
@@ -248,36 +277,45 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
             display: 0,
             height: server_h,
             fallback: 0,
+            degraded: false,
         },
         Section {
             sticky: 84,
             display: 1,
             height: system_h,
             fallback: 0,
+            degraded: false,
         },
         Section {
             sticky: 83,
             display: 2,
             height: history_h,
             fallback: 0,
+            degraded: false,
         },
         Section {
             sticky: 70,
             display: 3,
             height: cache_h,
             fallback: 0,
+            degraded: false,
         },
         Section {
             sticky: 80,
             display: 4,
             height: requests_h,
             fallback: 2,
+            degraded: false,
         },
+        // The SERVER section degrades to its two-line compact summary —
+        // the loop's tick and today's counts — rather than vanishing:
+        // the server's vital signs stay on short terminals too.
         Section {
             sticky: 62,
             display: 5,
             height: server_x_h,
-            fallback: 0,
+            fallback: 2,
+            degraded: false,
         },
     ];
     sections.retain(|s| s.height > 0);
@@ -296,6 +334,7 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
             budget -= s.fallback as i64;
             kept_sticky.push(s.sticky);
             s.height = s.fallback;
+            s.degraded = true;
         }
     }
     sections.retain(|s| kept_sticky.contains(&s.sticky));
@@ -317,19 +356,33 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) {
     let layout = Layout::vertical(constraints).split(area);
 
     render_header(frame, data, layout[0]);
+    let mut history_head = None;
     for (idx, s) in sections.iter().enumerate() {
         let section_area = layout[idx + 1];
         match s.display {
             0 => render_server(frame, data, section_area),
             1 => render_system(frame, data, section_area),
-            2 => render_history(frame, data, section_area),
+            2 => {
+                render_history(frame, data, section_area);
+                history_head = Some(Rect {
+                    height: 1,
+                    ..section_area
+                });
+            }
             3 => render_cache(frame, data, section_area),
             4 => render_requests(frame, data, section_area),
-            5 => render_server_extra(frame, data, section_area),
+            5 => {
+                if s.degraded {
+                    render_server_compact(frame, data, section_area);
+                } else {
+                    render_server_extra(frame, data, section_area);
+                }
+            }
             _ => {}
         }
     }
     render_footer(frame, data, layout[layout.len() - 1]);
+    history_head
 }
 
 // MARK: - Dashboard layout
@@ -340,7 +393,7 @@ const LIVE_SERIES: [&str; 6] = ["DECODE", "PREFILL", "GPU", "CPU", "RAM", "CACHE
 /// The dashboard at normal terminal sizes: live gauges stacked upper
 /// left, the selected history chart filling the upper right, and the
 /// textual metrics in a grid across the bottom.
-fn render_dashboard(frame: &mut Frame, data: &UiData, area: Rect) {
+fn render_dashboard(frame: &mut Frame, data: &UiData, area: Rect) -> Option<Rect> {
     let content = Rect {
         y: area.y + 2,
         height: area.height.saturating_sub(3),
@@ -383,6 +436,11 @@ fn render_dashboard(frame: &mut Frame, data: &UiData, area: Rect) {
             ..area
         },
     );
+    // The HISTORY head line's rect — the tab strip's hit region.
+    Some(Rect {
+        height: 1,
+        ..cols[2]
+    })
 }
 
 fn render_live_charts(frame: &mut Frame, data: &UiData, area: Rect) {
@@ -502,9 +560,12 @@ fn render_live_chart(frame: &mut Frame, data: &UiData, area: Rect, label: &str) 
     );
 }
 
-/// The bottom half of the dashboard: three metric columns over three
-/// more, sized so throughput/scheduler/memory get their full rows and
-/// cache/server/requests share the remainder.
+/// The bottom half of the dashboard: the resources column (METAL MEMORY,
+/// with the compact SERVER summary beneath it when narrow) beside
+/// throughput and scheduler, cache and a full-width requests column
+/// below. METAL MEMORY sits in the first column so the resource gauges
+/// above stack straight onto it; throughput follows directly under the
+/// history chart.
 fn render_metrics_grid(frame: &mut Frame, data: &UiData, area: Rect) {
     if area.height == 0 {
         return;
@@ -514,17 +575,64 @@ fn render_metrics_grid(frame: &mut Frame, data: &UiData, area: Rect) {
         height: row1_h,
         ..area
     };
+    if area.width >= 140 {
+        // Wide: the resources column rides beside the gauges above it,
+        // server keeps the fourth slot — wide enough for the today row —
+        // and the whole second row goes to cache and a full-width
+        // requests column.
+        let cols = Layout::horizontal([
+            Constraint::Percentage(24),
+            Constraint::Length(2),
+            Constraint::Percentage(25),
+            Constraint::Length(2),
+            Constraint::Percentage(20),
+            Constraint::Length(2),
+            Constraint::Percentage(28),
+        ])
+        .split(row1);
+        render_memory(frame, data, cols[0]);
+        render_throughput(frame, data, cols[2]);
+        render_scheduler(frame, data, cols[4]);
+        render_server_extra(frame, data, cols[6]);
+
+        if area.height > row1_h {
+            let row2 = Rect {
+                y: area.y + row1_h,
+                height: area.height - row1_h,
+                ..area
+            };
+            let cols = Layout::horizontal([
+                Constraint::Length(32),
+                Constraint::Length(2),
+                Constraint::Min(0),
+            ])
+            .split(row2);
+            render_cache(frame, data, cols[0]);
+            render_requests(frame, data, cols[2]);
+        }
+        return;
+    }
+
     let cols = Layout::horizontal([
-        Constraint::Percentage(40),
-        Constraint::Length(2),
         Constraint::Percentage(30),
+        Constraint::Length(2),
+        Constraint::Percentage(40),
         Constraint::Length(2),
         Constraint::Percentage(30),
     ])
     .split(row1);
-    render_throughput(frame, data, cols[0]);
-    render_scheduler(frame, data, cols[2]);
-    render_memory(frame, data, cols[4]);
+    // The first column is the resources stack: METAL MEMORY over the
+    // compact SERVER summary, directly beneath the resource gauges. The
+    // full SERVER section needs the wide layout.
+    let first = Layout::vertical([
+        Constraint::Length(row1_h.saturating_sub(2)),
+        Constraint::Length(2),
+    ])
+    .split(cols[0]);
+    render_memory(frame, data, first[0]);
+    render_server_compact(frame, data, first[1]);
+    render_throughput(frame, data, cols[2]);
+    render_scheduler(frame, data, cols[4]);
 
     if area.height > row1_h {
         let row2 = Rect {
@@ -532,20 +640,43 @@ fn render_metrics_grid(frame: &mut Frame, data: &UiData, area: Rect) {
             height: area.height - row1_h,
             ..area
         };
-        // Cache and server take content-fit widths; requests keeps the
-        // leftover so its counters wrap in the widest column available.
+        // Cache takes a content-fit width; requests owns the rest of the
+        // row, exactly as in the wide layout.
         let cols = Layout::horizontal([
-            Constraint::Length(30),
-            Constraint::Length(2),
-            Constraint::Length(38),
+            Constraint::Length(32),
             Constraint::Length(2),
             Constraint::Min(0),
         ])
         .split(row2);
         render_cache(frame, data, cols[0]);
-        render_server_extra(frame, data, cols[2]);
-        render_requests(frame, data, cols[4]);
+        render_requests(frame, data, cols[2]);
     }
+}
+
+/// A two-line SERVER summary for the narrower dashboard, where the full
+/// section does not fit beside a full-width requests panel.
+fn render_server_compact(frame: &mut Frame, data: &UiData, area: Rect) {
+    let p = data.theme;
+    let mut lines = vec![Line::from(Span::styled(
+        "SERVER",
+        data.style(p.label, true),
+    ))];
+    if let Some(doc) = &data.snap.status {
+        let tick = doc
+            .loop_max_tick_ms()
+            .map(|t| format!("tick {:.1} s", t / 1000.0))
+            .unwrap_or_else(|| "tick —".to_string());
+        let today = format!(
+            "today {} req",
+            formatters::int(Some(data.snap.today_done as f64))
+        );
+        lines.push(Line::from(vec![
+            Span::styled(tick, data.style(p.label, false)),
+            Span::styled(" · ", data.style(p.muted, false)),
+            Span::styled(today, data.style(p.label, false)),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn render_throughput(frame: &mut Frame, data: &UiData, area: Rect) {
@@ -563,7 +694,7 @@ fn render_scheduler(frame: &mut Frame, data: &UiData, area: Rect) {
     let Some(doc) = &data.snap.status else {
         return;
     };
-    let lines: Vec<Line> = scheduler_lines(data, doc, area.height as usize)
+    let lines: Vec<Line> = scheduler_lines(data, doc, area.height as usize, area.width as usize)
         .into_iter()
         .map(Line::from)
         .collect();
@@ -602,7 +733,7 @@ fn render_header(frame: &mut Frame, data: &UiData, area: Rect) {
     let p = data.theme;
     let w = area.width as usize;
     let mut line1 = Line::default();
-    line1.push_span(Span::styled(" splash-btop ", data.style(p.accent, true)));
+    line1.push_span(Span::styled("splash-btop ", data.style(p.accent, true)));
     if let Some(port) = data.snap.port {
         line1.push_span(Span::styled(
             format!("· splash @ 127.0.0.1:{port}"),
@@ -637,14 +768,18 @@ fn render_header(frame: &mut Frame, data: &UiData, area: Rect) {
 
     let mut line2 = Line::default();
     if let Some(doc) = &data.snap.status {
-        // Line 2 is the model cell plus ranked tail segments. The old
-        // fixed reserves (56/34 cols) were smaller than the measured tail
+        // Line 2 leads with the server's health and warnings — ready,
+        // thermal, pressure, weights — then the separator, the model
+        // cell, and the model's diagnostics (context, modalities). The
+        // operational signals (ready, pressure) and the separator never
+        // drop; under width pressure the model cell and its diagnostics
+        // truncate first — they are the secondary reading. The old fixed
+        // reserves (56/34 cols) were smaller than the measured tail
         // (74-100 cols), so pressure and weights hard-clipped at every
-        // width the dashboard uses. Instead: rank the droppable segments,
-        // keep as many as fit (most important first), and give the model
-        // cell whatever room remains. The operational signals (ready,
-        // pressure) and the separator never drop.
+        // width the dashboard uses; the ranked segments below keep as
+        // many as fit instead.
         const MIN_MODEL: usize = 8;
+        const SEP: &str = "    ";
         struct Seg {
             text: String,
             color: Color,
@@ -653,36 +788,6 @@ fn render_header(frame: &mut Frame, data: &UiData, area: Rect) {
             rank: usize,
         }
         let mut segs: Vec<Seg> = Vec::new();
-        if let Some(ctx) = doc.maximum_context_tokens() {
-            segs.push(Seg {
-                text: format!("ctx {}", formatters::tokens(Some(ctx as f64))),
-                color: p.muted,
-                bold: false,
-                rank: 4,
-            });
-        }
-        let modalities = doc.input_modalities();
-        if !modalities.is_empty() {
-            segs.push(Seg {
-                text: format!(" · {}", modalities.join("+")),
-                color: p.muted,
-                bold: false,
-                rank: 3,
-            });
-        } else if doc.vision() == Some(true) {
-            segs.push(Seg {
-                text: " · vision".to_string(),
-                color: p.muted,
-                bold: false,
-                rank: 3,
-            });
-        }
-        segs.push(Seg {
-            text: "    ".to_string(),
-            color: p.muted,
-            bold: false,
-            rank: 0,
-        });
         let ready = doc.ready() == Some(true);
         segs.push(Seg {
             text: if ready { "ready" } else { "not ready" }.to_string(),
@@ -730,6 +835,36 @@ fn render_header(frame: &mut Frame, data: &UiData, area: Rect) {
                 rank: 2,
             });
         }
+        segs.push(Seg {
+            text: SEP.to_string(),
+            color: p.muted,
+            bold: false,
+            rank: 0,
+        });
+        if let Some(ctx) = doc.maximum_context_tokens() {
+            segs.push(Seg {
+                text: format!("ctx {}", formatters::tokens(Some(ctx as f64))),
+                color: p.muted,
+                bold: false,
+                rank: 4,
+            });
+        }
+        let modalities = doc.input_modalities();
+        if !modalities.is_empty() {
+            segs.push(Seg {
+                text: format!(" · {}", modalities.join("+")),
+                color: p.muted,
+                bold: false,
+                rank: 3,
+            });
+        } else if doc.vision() == Some(true) {
+            segs.push(Seg {
+                text: " · vision".to_string(),
+                color: p.muted,
+                bold: false,
+                rank: 3,
+            });
+        }
 
         let width_of = |s: &Seg| s.text.chars().count();
         let base: usize = segs.iter().filter(|s| s.rank == 0).map(&width_of).sum();
@@ -752,21 +887,29 @@ fn render_header(frame: &mut Frame, data: &UiData, area: Rect) {
             used -= width_of(&segs[i]);
         }
         let model_w = w.saturating_sub(used + 2).max(MIN_MODEL);
-        line2.push_span(Span::styled(
+        let model_cell = Span::styled(
             format!(
                 " {} ",
                 ellipsize(doc.served_model().unwrap_or("?"), model_w)
             ),
             data.style(p.accent, true),
-        ));
+        );
+        // Health segments first; the model cell rides in right after the
+        // separator, so it truncates before the health signals do.
+        let mut model_placed = false;
         for (i, s) in segs.iter().enumerate() {
-            if s.rank == 0 || kept.contains(&i) {
+            let show = s.rank == 0 || kept.contains(&i);
+            if show {
                 line2.push_span(Span::styled(s.text.clone(), data.style(s.color, s.bold)));
+            }
+            if !model_placed && show && s.text == SEP {
+                line2.push_span(model_cell.clone());
+                model_placed = true;
             }
         }
     } else if let Some(err) = &data.snap.fetch_error {
         line2.push_span(Span::styled(
-            format!(" status unavailable: {err}"),
+            format!("status unavailable: {err}"),
             data.style(p.warn, false),
         ));
     }
@@ -823,7 +966,7 @@ fn render_server(frame: &mut Frame, data: &UiData, area: Rect) {
             col_width = ((w.saturating_sub(8)) / 2).max(20);
         }
     }
-    let scheduler = scheduler_lines(data, doc, area.height as usize);
+    let scheduler = scheduler_lines(data, doc, area.height as usize, col_width);
 
     let mut chosen: Vec<&Vec<Vec<Span>>> = vec![&throughput];
     if columns == 3 {
@@ -997,7 +1140,12 @@ fn throughput_lines<'a>(data: &UiData, doc: &StatusDoc) -> Vec<Vec<Span<'a>>> {
     out
 }
 
-fn scheduler_lines<'a>(data: &UiData, doc: &StatusDoc, max_rows: usize) -> Vec<Vec<Span<'a>>> {
+fn scheduler_lines<'a>(
+    data: &UiData,
+    doc: &StatusDoc,
+    max_rows: usize,
+    width: usize,
+) -> Vec<Vec<Span<'a>>> {
     let p = data.theme;
     let mut out = vec![vec![Span::styled("SCHEDULER", data.style(p.label, true))]];
     out.push(kv_spans(
@@ -1072,11 +1220,19 @@ fn scheduler_lines<'a>(data: &UiData, doc: &StatusDoc, max_rows: usize) -> Vec<V
             // Over budget — a backlog adds the admission row (10 total).
             // Fold the static limit into the conn row instead of letting
             // the last row clip silently; without a conn row, drop it.
+            // The fold is ellipsized to the column — a hard clip would
+            // cut it mid-token exactly when a backlog fills the panel.
             if let Some(idx) = conn_idx {
-                out[idx].push(Span::styled(
-                    format!(" · limit concurrent {limit}"),
-                    data.style(p.muted, false),
-                ));
+                let fold = format!(" · limit concurrent {limit}");
+                // The conn row's spans already carry the 12-column key.
+                let used = out[idx].iter().map(|s| s.width()).sum::<usize>();
+                let avail = width.saturating_sub(used);
+                if avail >= 4 {
+                    out[idx].push(Span::styled(
+                        ellipsize(&fold, avail),
+                        data.style(p.muted, false),
+                    ));
+                }
             }
         } else {
             out.push(kv_spans(
@@ -1191,12 +1347,15 @@ fn cache_rows<'a>(data: &UiData, doc: &StatusDoc) -> Vec<Vec<Span<'a>>> {
         // overflow the narrow cache column and clip to " (w".
         out[0].push(Span::styled("  ! writes gated", data.style(p.crit, true)));
     }
+    // Both hit rates wear the same band grammar as the CACHE gauge and
+    // the history chart — series_color's hit bands — instead of fixed
+    // colors that say nothing about the reading.
     if let Some(block) = doc.cache_block_hit_rate() {
         out.push(kv_spans(
             data,
             "prefix",
             &formatters::pct(Some(block * 100.0), 1),
-            data.style(p.ok, false),
+            data.style(data.series_color(SeriesKind::Hit, block, 0.0), false),
         ));
     }
     if let Some(token) = doc.cache_token_hit_rate() {
@@ -1204,7 +1363,7 @@ fn cache_rows<'a>(data: &UiData, doc: &StatusDoc) -> Vec<Vec<Span<'a>>> {
             data,
             "tokens",
             &formatters::pct(Some(token * 100.0), 1),
-            data.style(p.muted, false),
+            data.style(data.series_color(SeriesKind::Hit, token, 0.0), false),
         ));
     }
     if let (Some(reused), Some(prompt)) = (doc.cache_reused_tokens(), doc.cache_prompt_tokens()) {
@@ -1302,18 +1461,9 @@ fn render_server_extra(frame: &mut Frame, data: &UiData, area: Rect) {
         formatters::int(Some(data.snap.today_output as f64))
     );
     let mut lines = vec![title];
-    lines.push(Line::from(kv_spans(
-        data,
-        "ane",
-        &ane,
-        data.style(p.label, false),
-    )));
-    lines.push(Line::from(kv_spans(
-        data,
-        "ssd reads",
-        &formatters::bytes(doc.weights_read_bytes()),
-        data.style(p.label, false),
-    )));
+    // Health first — the loop's age and tick are the server's vital
+    // signs; weights state and today's counts follow; the diagnostics
+    // (ANE placement, SSD weight reads) trail.
     lines.push(Line::from(kv_spans(
         data,
         "health",
@@ -1330,6 +1480,18 @@ fn render_server_extra(frame: &mut Frame, data: &UiData, area: Rect) {
         data,
         "today",
         &today,
+        data.style(p.label, false),
+    )));
+    lines.push(Line::from(kv_spans(
+        data,
+        "ane",
+        &ane,
+        data.style(p.label, false),
+    )));
+    lines.push(Line::from(kv_spans(
+        data,
+        "ssd reads",
+        &formatters::bytes(doc.weights_read_bytes()),
         data.style(p.label, false),
     )));
     frame.render_widget(Paragraph::new(lines), area);
@@ -1452,7 +1614,12 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
         };
         let gen = format!("{progress}{priority}");
         active_lines.push(Line::from(vec![
-            Span::styled(format!("#{}      ", r.id), data.style(p.accent, false)),
+            // Padded, not space-suffixed: wide ids stay aligned with the
+            // phase column that follows.
+            Span::styled(
+                format!("{:<9}", format!("#{}", r.id)),
+                data.style(p.accent, false),
+            ),
             Span::styled(
                 format!("{:<9}", r.phase),
                 data.style(if r.phase == "decode" { p.ok } else { p.warn }, false),
@@ -1647,30 +1814,23 @@ fn render_system(frame: &mut Frame, data: &UiData, area: Rect) {
                 continue;
             };
             let cur = s.values.last().copied().flatten();
-            let (text, color, frac) = match (s.kind, cur) {
+            let (text, frac) = match (s.kind, cur) {
                 (SeriesKind::Speed, Some(v)) => {
                     let pk = peak(s.label);
                     (
                         format!("{}/s", formatters::int(Some(v))),
-                        speed_color(p, v),
                         if pk > 0.0 { Some(v / pk) } else { None },
                     )
                 }
-                (SeriesKind::Load, Some(v)) => {
-                    (formatters::percent(Some(v)), data.level_color(v), Some(v))
-                }
-                (SeriesKind::Hit, Some(v)) => (
-                    formatters::percent(Some(v)),
-                    if v >= 0.9 {
-                        p.ok
-                    } else if v >= 0.5 {
-                        ORANGE
-                    } else {
-                        p.crit
-                    },
-                    Some(v),
-                ),
-                (_, _) => ("—".to_string(), p.muted, None),
+                (SeriesKind::Load, Some(v)) => (formatters::percent(Some(v)), Some(v)),
+                (SeriesKind::Hit, Some(v)) => (formatters::percent(Some(v)), Some(v)),
+                (_, _) => ("—".to_string(), None),
+            };
+            // One color grammar with the gauges, the chart and the CACHE
+            // rows: series_color owns the bands.
+            let color = match (s.kind, cur) {
+                (_, Some(v)) => data.series_color(s.kind, v, frac.unwrap_or(0.0)),
+                (_, None) => p.muted,
             };
             spans.push(Span::styled(
                 format!("{:<7}{:>8} {}", s.label, text, formatters::bar(frac, 6)),
@@ -1682,84 +1842,197 @@ fn render_system(frame: &mut Frame, data: &UiData, area: Rect) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+/// The HISTORY head line's text pieces: "HISTORY" then one piece per
+/// series — ` [label]` when selected, ` {label}` otherwise. The
+/// renderer styles these pieces and [history_tab_hit] measures their
+/// widths, so a click lands on exactly the tab that was drawn. Labels
+/// are ASCII, so a piece's char count is its rendered width.
+pub fn history_head_texts(labels: &[&str], sel: usize) -> Vec<String> {
+    let mut texts = vec!["HISTORY".to_string()];
+    for (i, label) in labels.iter().enumerate() {
+        texts.push(if i == sel {
+            format!(" [{label}]")
+        } else {
+            format!(" {label}")
+        });
+    }
+    texts
+}
+
+/// Which history tab (if any) a terminal click lands on. `head` is the
+/// head line's rect as rendered (from [render_capture]); `col`/`row`
+/// the clicked cell. Tab x-ranges come from the same [history_head_texts]
+/// the renderer lays out — never hardcoded screen positions — so the
+/// hit-test is correct at every dashboard and fallback size. Clicks off
+/// the tabs (the HISTORY word, the chart body, anywhere else) return
+/// None.
+pub fn history_tab_hit(
+    head: Rect,
+    col: u16,
+    row: u16,
+    labels: &[&str],
+    sel: usize,
+) -> Option<usize> {
+    if head.width == 0 || row != head.y || col < head.x {
+        return None;
+    }
+    let rel = (col - head.x) as usize;
+    if rel >= head.width as usize {
+        return None;
+    }
+    let texts = history_head_texts(labels, sel);
+    // texts[0] is the HISTORY word; texts[1 + i] is tab i.
+    let mut x = texts[0].chars().count();
+    for (i, text) in texts.iter().skip(1).enumerate() {
+        let w = text.chars().count();
+        if rel >= x && rel < x + w {
+            return Some(i);
+        }
+        x += w;
+    }
+    None
+}
+
 /// The HISTORY panel: the selected metric as a real-time bar chart —
 /// chunky thermometer-colored columns, newest sample on the right —
-/// with a tab strip on top; Tab / Shift-Tab cycles the series.
+/// with a tab strip on top; Tab / Shift-Tab — or a click on a tab —
+/// selects the series. The head
+/// line labels the chart itself: the selected metric (bracketed tab),
+/// now/peak/avg over the plotted window with units, that window's
+/// length, and the scale the bars draw against — so the bars never
+/// read color alone.
 fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
     let p = data.theme;
     if area.height < 2 || data.history.is_empty() {
         return;
     }
     let sel = data.history_tab.min(data.history.len() - 1);
+    let series = &data.history[sel];
 
-    let mut head: Vec<Span> = vec![Span::styled("HISTORY", data.style(p.label, true))];
-    for (i, s) in data.history.iter().enumerate() {
-        let label = if i == sel {
-            format!(" [{}]", s.label)
-        } else {
-            format!(" {}", s.label)
-        };
-        head.push(Span::styled(
-            label,
-            if i == sel {
-                data.style(p.accent, true)
+    // The chart's own window and scale are computed before the head so
+    // the head can label them: which metric, over how long a window,
+    // against what range.
+    let bar_h = (area.height - 1) as usize;
+    let cols = area.width as usize;
+    let sampled: Vec<Option<f64>> = series
+        .values
+        .iter()
+        .rev()
+        .take(cols)
+        .rev()
+        .cloned()
+        .collect();
+    // The right edge is "now": pad the left so short history hugs it.
+    // Borrowed, not moved: the head labels below describe these very
+    // samples.
+    let mut values: Vec<Option<f64>> = vec![None; cols.saturating_sub(sampled.len())];
+    values.extend_from_slice(&sampled);
+    let scale = match series.kind {
+        SeriesKind::Load | SeriesKind::Hit => Some((0.0, 1.0)),
+        // Speed autoscales to the window's own range: a steady decode
+        // with a few percent of jitter would otherwise round to a
+        // solid block against a zero-based max.
+        SeriesKind::Speed | SeriesKind::Time | SeriesKind::Count => {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for v in values.iter().filter_map(|v| *v) {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            if hi == f64::NEG_INFINITY {
+                None
             } else {
-                data.style(p.muted, false)
-            },
-        ));
+                Some((lo, hi))
+            }
+        }
+    };
+
+    // The head's text pieces come from the same helper the mouse
+    // hit-test measures, so a click lands on exactly the drawn tab.
+    let labels: Vec<&str> = data.history.iter().map(|s| s.label).collect();
+    let texts = history_head_texts(&labels, sel);
+    let mut head: Vec<Span> = Vec::with_capacity(texts.len());
+    for (i, text) in texts.iter().enumerate() {
+        let style = if i == 0 {
+            data.style(p.label, true)
+        } else if i - 1 == sel {
+            data.style(p.accent, true)
+        } else {
+            data.style(p.muted, false)
+        };
+        head.push(Span::styled(text.clone(), style));
     }
-    let win_secs = data.history[sel].values.len() as f64 * data.interval;
+    // The window is the plotted one: the chart draws only the newest
+    // `cols` samples, so the duration comes from what is displayed —
+    // not the whole buffer, which would overstate the window whenever
+    // history outgrows the chart columns.
+    let win_secs = sampled.len() as f64 * data.interval;
     let win = if win_secs >= 60.0 {
         format!("{}m", (win_secs / 60.0) as u64)
     } else {
         format!("{}s", win_secs as u64)
     };
-    if let Some(v) = data.history[sel].values.last().copied().flatten() {
-        let now = match data.history[sel].kind {
+    // now stays the latest buffered sample — the rightmost bar.
+    if let Some(v) = series.values.last().copied().flatten() {
+        let now = match series.kind {
             SeriesKind::Speed => format!("{} tok/s", formatters::int(Some(v))),
             SeriesKind::Time => format!("{:.1} ms", v),
             SeriesKind::Count => formatters::int(Some(v)),
             _ => formatters::percent(Some(v)),
         };
-        let pk = data.history[sel]
-            .values
-            .iter()
-            .filter_map(|v| *v)
-            .fold(0.0f64, f64::max);
-        let peak = match data.history[sel].kind {
+        // peak/avg describe the plotted window too: scanning the whole
+        // buffer would report a spike that scrolled out of the chart.
+        let pk = sampled.iter().filter_map(|v| *v).fold(0.0f64, f64::max);
+        let peak = match series.kind {
             SeriesKind::Speed => format!(" · peak {}/s", formatters::int(Some(pk))),
             SeriesKind::Time => format!(" · peak {:.1} ms", pk),
             SeriesKind::Count => format!(" · peak {}", formatters::int(Some(pk))),
             _ => String::new(),
         };
-        let count = data.history[sel]
-            .values
-            .iter()
-            .filter(|v| v.is_some())
-            .count();
+        let count = sampled.iter().filter(|v| v.is_some()).count();
         let avg = if count > 0 {
-            data.history[sel]
-                .values
-                .iter()
-                .filter_map(|v| *v)
-                .sum::<f64>()
-                / count as f64
+            sampled.iter().filter_map(|v| *v).sum::<f64>() / count as f64
         } else {
             0.0
         };
-        let avg_s = match data.history[sel].kind {
+        let avg_s = match series.kind {
             SeriesKind::Speed => format!(" · avg {:.1}", avg),
             SeriesKind::Time => format!(" · avg {:.1} ms", avg),
             SeriesKind::Count => format!(" · avg {:.0}", avg),
             _ => format!(" · avg {}", formatters::percent(Some(avg))),
         };
+        // The scale the bars actually draw against: autoscaled series
+        // say so; the fixed 0...100% loads and hit rates name their
+        // range instead of leaving the color bands to speak alone.
+        let scale_s = match (series.kind, scale) {
+            (SeriesKind::Speed, Some((lo, hi))) => format!(
+                " · auto {}–{}/s",
+                formatters::int(Some(lo)),
+                formatters::int(Some(hi))
+            ),
+            (SeriesKind::Time, Some((lo, hi))) => {
+                format!(" · auto {:.0}–{:.0} ms", lo, hi)
+            }
+            (SeriesKind::Count, Some((lo, hi))) => format!(
+                " · auto {}–{}",
+                formatters::int(Some(lo)),
+                formatters::int(Some(hi))
+            ),
+            (SeriesKind::Load | SeriesKind::Hit, Some(_)) => " · 0–100%".to_string(),
+            _ => String::new(),
+        };
         // The stats tail is dropped piece by piece below when the head
         // line would overflow the column — the tab strip and the
-        // selected tab always stay visible.
-        let mut tail: Vec<String> =
-            vec![format!("  · now {now}"), peak, avg_s, format!(" · {win}")];
+        // selected tab always stay visible. Drop order (last kept
+        // first): avg, peak, scale, window; now is the last stat to go.
+        let mut tail: Vec<String> = vec![
+            format!("  · now {now}"),
+            format!(" · {win}"),
+            scale_s,
+            peak,
+            avg_s,
+        ];
         tail.retain(|t| !t.is_empty());
-        // Drop in priority order (window first, then avg, peak, now).
         let w = area.width as usize;
         let base: usize = head.iter().map(|s| s.width()).sum();
         let mut tail_w: usize = tail.iter().map(|t| t.chars().count()).sum();
@@ -1773,37 +2046,9 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
     }
     frame.render_widget(Paragraph::new(Line::from(head)), Rect { height: 1, ..area });
 
-    let bar_h = (area.height - 1) as usize;
-    let series = &data.history[sel];
-    let cols = area.width as usize;
-    let sampled: Vec<Option<f64>> = series
-        .values
-        .iter()
-        .rev()
-        .take(cols)
-        .rev()
-        .cloned()
-        .collect();
-    // The right edge is "now": pad the left so short history hugs it.
-    let mut values: Vec<Option<f64>> = vec![None; cols.saturating_sub(sampled.len())];
-    values.extend(sampled);
-    let (lo, hi) = match series.kind {
-        SeriesKind::Load | SeriesKind::Hit => (0.0, 1.0),
-        // Speed autoscales to the window's own range: a steady decode
-        // with a few percent of jitter would otherwise round to a
-        // solid block against a zero-based max.
-        SeriesKind::Speed | SeriesKind::Time | SeriesKind::Count => {
-            let mut lo = f64::INFINITY;
-            let mut hi = f64::NEG_INFINITY;
-            for v in values.iter().filter_map(|v| *v) {
-                lo = lo.min(v);
-                hi = hi.max(v);
-            }
-            if hi == f64::NEG_INFINITY {
-                return;
-            }
-            (lo, hi)
-        }
+    let Some((lo, hi)) = scale else {
+        // Nothing sampled yet: the tab strip above already rendered.
+        return;
     };
     let span = hi - lo;
     let buf = frame.buffer_mut();
@@ -1817,22 +2062,9 @@ fn render_history(frame: &mut Frame, data: &UiData, area: Rect) {
             (((v - lo) / span) * bar_h as f64).round() as usize
         };
         let rel = if span > 0.0 { (v - lo) / span } else { 0.5 };
-        let color = match series.kind {
-            SeriesKind::Speed => speed_color(p, *v),
-            SeriesKind::Hit => {
-                if *v >= 0.9 {
-                    p.ok
-                } else if *v >= 0.5 {
-                    ORANGE
-                } else {
-                    p.crit
-                }
-            }
-            // Latency and queue depth: higher is worse, so color by
-            // position in the window, not by an absolute band.
-            SeriesKind::Time | SeriesKind::Count => data.level_color(rel),
-            SeriesKind::Load => data.level_color(*v),
-        };
+        // One color grammar with the gauges and the head row:
+        // series_color owns the bands.
+        let color = data.series_color(series.kind, *v, rel);
         let style = data.style(color, false);
         for row in 0..height.min(bar_h) {
             let pos = (area.x + x as u16, area.y + area.height - 1 - row as u16);
@@ -1964,7 +2196,7 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
     let p = data.theme;
     frame.render_widget(Clear, area);
     let width = area.width.min(72);
-    let height = area.height.min(22);
+    let height = area.height.min(28);
     let block_area = Rect {
         x: area.x + (area.width - width) / 2,
         y: area.y + (area.height - height) / 2,
@@ -1984,6 +2216,7 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
         ("r", "refresh now"),
         ("t", "cycle theme (default → dracula → light)"),
         ("Tab / ⇧Tab", "pick the history graph shown"),
+        ("click", "select a history tab"),
         ("1 / 2", "focus the server / requests pane"),
         ("0", "show every panel again"),
         ("?", "this help"),
@@ -2004,7 +2237,14 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
         "History tabs: DECODE/PREFILL are the live batch speed while the",
         "phase runs (the server block shows averages);",
         "TTFT/ITL are ms; QUEUE is depth; MEM is charged Metal memory;",
-        "newest sample sits at the right edge of the chart.",
+        "newest sample sits at the right edge of the chart. The head",
+        "line labels the selected metric, its stats, the window and",
+        "the scale the bars draw against.",
+        "",
+        "Color bands (gauges, bars and the chart): load green under",
+        "60%, yellow 60–84%, red from 85%; speed green from 50 tok/s,",
+        "orange from 20, red below; hit rate green from 90%, orange",
+        "from 50%. TTFT is time to first token, ITL inter-token latency.",
         "",
         "discovery: --port, $SPLASH_PORT, splash's serve-<port>.json",
         "records, running splash server processes, then common ports.",
@@ -2170,6 +2410,83 @@ mod tests {
                 "{title} missing from the dashboard"
             );
         }
+        // The narrower dashboard still keeps SERVER above the bottom row
+        // and gives REQUESTS the wide column there.
+        let server_y = (0..30)
+            .find(|y| row(*y).contains("SERVER"))
+            .expect("server summary");
+        let requests_y = (0..30)
+            .find(|y| row(*y).contains("REQUESTS"))
+            .expect("requests panel");
+        assert!(server_y < 23, "server summary rides in the top metric area");
+        assert!(requests_y > server_y, "requests owns the bottom row");
+        let requests_x = row(requests_y).find("REQUESTS").expect("requests title");
+        assert!(
+            requests_x < 40,
+            "requests is not squeezed into a narrow column: {:?}",
+            row(requests_y)
+        );
+        // The resources column leads the metric grid: METAL MEMORY sits
+        // left of throughput, which keeps its place right of the gauge
+        // column — directly under the history chart.
+        let grid_line = row(bottom_title.expect("throughput row"));
+        let memory_x = grid_line.find("METAL MEMORY").expect("resources column");
+        let throughput_x = grid_line.find("THROUGHPUT").expect("throughput");
+        assert!(
+            memory_x < throughput_x,
+            "METAL MEMORY leads the grid, grouping the resource panels"
+        );
+        assert!(
+            throughput_x > 28,
+            "throughput stays right of the gauge column, under the chart"
+        );
+    }
+
+    /// On a wide terminal server joins the top metric row, leaving the
+    /// bottom row to cache and a full-width requests column.
+    #[test]
+    fn test_wide_grid_widens_requests() {
+        let doc = StatusDoc::parse(br#"{"server":{"ane_ffn_state":"off"}}"#).unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            ..Default::default()
+        };
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: vec![],
+            history_tab: 0,
+            focus: 0,
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(147, 14)).unwrap();
+        term.draw(|frame| render_metrics_grid(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let row = |y: u16| -> String { (0..147).map(|x| buffer[(x, y)].symbol()).collect() };
+        let find_y = |title: &str| (0..14u16).find(|y| row(*y).contains(title));
+        let server_y = find_y("SERVER").expect("server panel");
+        let throughput_y = find_y("THROUGHPUT").expect("throughput panel");
+        let requests_y = find_y("REQUESTS").expect("requests panel");
+        assert_eq!(server_y, throughput_y, "server shares the top metric row");
+        assert!(requests_y > server_y, "requests owns the bottom row");
+        let requests_line = row(requests_y);
+        let requests_x = requests_line.find("REQUESTS").expect("requests title");
+        assert!(
+            requests_x < 40,
+            "requests starts past the narrow cache column: {requests_line:?}"
+        );
+        // The resources column leads the wide grid too.
+        let grid_line = row(server_y);
+        let memory_x = grid_line.find("METAL MEMORY").expect("resources column");
+        let throughput_x = grid_line.find("THROUGHPUT").expect("throughput");
+        assert!(
+            memory_x < throughput_x,
+            "resources lead the wide grid: {grid_line:?}"
+        );
     }
 
     /// A cramped gauge column degrades visibly: every gauge that still
@@ -2458,7 +2775,7 @@ mod tests {
             history_tab: 0,
             focus: 0,
         };
-        let rows = scheduler_lines(&data, &doc, 9);
+        let rows = scheduler_lines(&data, &doc, 9, 60);
         let lines: Vec<Line> = rows.into_iter().map(Line::from).collect();
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 12)).unwrap();
         term.draw(|frame| frame.render_widget(Paragraph::new(lines), frame.area()))
@@ -2529,6 +2846,14 @@ mod tests {
             "pressure clips no more: {line2:?}"
         );
         assert!(line2.contains("ready"), "ready stays: {line2:?}");
+        // Health leads the line; the model cell trails it.
+        let ready_x = line2.find("ready").expect("ready");
+        let pressure_x = line2.find("pressure").expect("pressure");
+        let model_x = line2.find("unsloth").expect("model cell");
+        assert!(
+            ready_x < pressure_x && pressure_x < model_x,
+            "health leads, model trails: {line2:?}"
+        );
     }
 
     /// The head's stats tail yields to the tab strip at narrow widths:
@@ -2577,7 +2902,476 @@ mod tests {
         assert!(!head.contains("avg"), "avg yields with it: {head:?}");
     }
 
-    /// Under a cramped column the panel budgets wrapped rows in priority
+    /// The head labels the chart's scale: autoscaled series say "auto
+    /// lo–hi" with their units, fixed-scale loads name the 0–100%
+    /// range instead of leaving the color bands to speak alone.
+    #[test]
+    fn test_history_head_labels_scale() {
+        let labels = [
+            "DECODE", "PREFILL", "GPU", "CPU", "RAM", "CACHE", "TTFT", "ITL", "QUEUE", "MEM",
+        ];
+        let build = |kind, lo, hi| {
+            labels
+                .iter()
+                .map(|l| SeriesView {
+                    label: l,
+                    kind,
+                    values: vec![Some(lo), Some(hi)],
+                })
+                .collect::<Vec<_>>()
+        };
+        let snap = Snapshot::default();
+        // Speed autoscales to the window: the head carries its range.
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: build(SeriesKind::Speed, 100.0, 200.0),
+            history_tab: 0,
+            focus: 0,
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(130, 6)).unwrap();
+        term.draw(|frame| render_history(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let head: String = (0..130).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert!(
+            head.contains("auto 100–200/s"),
+            "the autoscale is labeled: {head:?}"
+        );
+        assert!(head.contains("2s"), "the window is labeled: {head:?}");
+        // Loads are fixed 0...100%: the head names the range.
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: build(SeriesKind::Load, 0.5, 0.75),
+            history_tab: 0,
+            focus: 0,
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(130, 6)).unwrap();
+        term.draw(|frame| render_history(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let head: String = (0..130).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert!(
+            head.contains("0–100%"),
+            "the fixed scale is labeled: {head:?}"
+        );
+    }
+
+    /// The head's window, peak and avg describe the plotted window —
+    /// the newest `cols` samples the bars actually draw — not the whole
+    /// buffer. With more buffered samples than chart columns the old
+    /// labels overstated the duration and reported a spike that had
+    /// already scrolled out of the chart.
+    #[test]
+    fn test_history_head_labels_plotted_window() {
+        // 200 buffered samples, 0.5s apart: a 999 spike sits at index
+        // 10 — far outside the visible window — and the last 100 ramp
+        // 100..=298 in steps of 2.
+        let decode = SeriesView {
+            label: "DECODE",
+            kind: SeriesKind::Count,
+            values: (0..200)
+                .map(|i| {
+                    if i < 100 {
+                        if i == 10 {
+                            Some(999.0)
+                        } else {
+                            Some(50.0)
+                        }
+                    } else {
+                        Some(100.0 + (i - 100) as f64 * 2.0)
+                    }
+                })
+                .collect(),
+        };
+        let flat = |label: &'static str, kind, v| SeriesView {
+            label,
+            kind,
+            values: vec![Some(v); 200],
+        };
+        let snap = Snapshot::default();
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 0.5,
+            help: false,
+            attempts: &[],
+            history: vec![
+                decode,
+                flat("GPU", SeriesKind::Load, 0.5),
+                flat("QUEUE", SeriesKind::Count, 0.0),
+            ],
+            history_tab: 0,
+            focus: 0,
+        };
+        // 90 chart columns < 200 buffered samples: the chart plots the
+        // newest 90 — values 120..=298 — over 90 × 0.5s = 45s.
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 6)).unwrap();
+        term.draw(|frame| render_history(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let head: String = (0..90).map(|x| buffer[(x, 0)].symbol()).collect();
+        // The visible window, not the whole buffer's 100s ("1m").
+        assert!(head.contains("· 45s"), "the plotted window: {head:?}");
+        assert!(!head.contains("1m"), "the buffer window leaks in: {head:?}");
+        // The visible peak/avg, not the hidden 999 spike's.
+        assert!(head.contains("peak 298"), "the visible peak: {head:?}");
+        assert!(
+            !head.contains("999"),
+            "the scrolled-out spike leaks in: {head:?}"
+        );
+        assert!(head.contains("avg 209"), "the visible avg: {head:?}");
+        // now stays the latest sample; the scale names the plotted range.
+        assert!(
+            head.contains("now 298"),
+            "now tracks the latest sample: {head:?}"
+        );
+        assert!(head.contains("auto 120–298"), "the plotted scale: {head:?}");
+    }
+
+    /// Mouse clicks select exactly the drawn tabs: each tab's x-range —
+    /// derived from the same history_head_texts the renderer lays out —
+    /// maps to its series, and everything else (the HISTORY word, the
+    /// stats tail, the chart body, cells off the head) misses.
+    #[test]
+    fn test_history_tab_hit_selects_drawn_tabs() {
+        let labels = ["DECODE", "PREFILL", "GPU"];
+        // Head at the origin. With DECODE selected the pieces are
+        // "HISTORY"(0-6), " [DECODE]"(7-15), " PREFILL"(16-23),
+        // " GPU"(24-27).
+        let head = Rect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 1,
+        };
+        // The HISTORY word never selects a tab.
+        assert_eq!(history_tab_hit(head, 0, 0, &labels, 0), None);
+        assert_eq!(history_tab_hit(head, 6, 0, &labels, 0), None);
+        // Each tab's first and last cell select it.
+        assert_eq!(history_tab_hit(head, 7, 0, &labels, 0), Some(0));
+        assert_eq!(history_tab_hit(head, 15, 0, &labels, 0), Some(0));
+        assert_eq!(history_tab_hit(head, 16, 0, &labels, 0), Some(1));
+        assert_eq!(history_tab_hit(head, 23, 0, &labels, 0), Some(1));
+        assert_eq!(history_tab_hit(head, 24, 0, &labels, 0), Some(2));
+        assert_eq!(history_tab_hit(head, 27, 0, &labels, 0), Some(2));
+        // Past the last tab (the stats tail) and off the head: no tab.
+        assert_eq!(history_tab_hit(head, 28, 0, &labels, 0), None);
+        assert_eq!(history_tab_hit(head, 40, 0, &labels, 0), None);
+        assert_eq!(history_tab_hit(head, 5, 1, &labels, 0), None); // chart body row
+                                                                   // A different selection widens the bracketed tab and shifts the
+                                                                   // offsets that follow.
+        assert_eq!(history_tab_hit(head, 7, 0, &labels, 1), Some(0));
+        assert_eq!(history_tab_hit(head, 14, 0, &labels, 1), Some(1));
+        // The real label set: the first tab starts right after HISTORY.
+        assert_eq!(history_tab_hit(head, 8, 0, &HISTORY_LABELS, 0), Some(0));
+    }
+
+    /// The hit-test agrees with the actual rendered geometry: clicking
+    /// where the buffer shows each tab label selects that series, so the
+    /// coordinates can never drift between draw and click.
+    #[test]
+    fn test_history_tab_hit_matches_rendered_tabs() {
+        let labels: [&str; 3] = ["DECODE", "PREFILL", "GPU"];
+        let history = labels
+            .iter()
+            .map(|&l| SeriesView {
+                label: l,
+                kind: SeriesKind::Count,
+                values: vec![Some(1.0), Some(2.0)],
+            })
+            .collect::<Vec<_>>();
+        let snap = Snapshot::default();
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history,
+            history_tab: 0,
+            focus: 0,
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 6)).unwrap();
+        term.draw(|frame| render_history(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let head: String = (0..60).map(|x| buffer[(x, 0)].symbol()).collect();
+        let head_rect = Rect {
+            x: 0,
+            y: 0,
+            width: 60,
+            height: 1,
+        };
+        for (i, &label) in labels.iter().enumerate() {
+            let pos = head
+                .find(label)
+                .unwrap_or_else(|| panic!("{label} missing from head: {head:?}"));
+            assert_eq!(
+                history_tab_hit(head_rect, pos as u16, 0, &labels, 0),
+                Some(i),
+                "clicking the drawn {label} (col {pos}) must select tab {i}"
+            );
+        }
+    }
+
+    /// Renders `data` into a `width`x`height` TestBackend and returns
+    /// render_capture's hit rect alongside the resulting buffer, so a
+    /// test can derive click coordinates from what was actually drawn.
+    fn capture_at(
+        width: u16,
+        height: u16,
+        data: &UiData<'_>,
+    ) -> (Option<Rect>, ratatui::buffer::Buffer) {
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        let mut rect = None;
+        term.draw(|frame| {
+            rect = render_capture(frame, data);
+        })
+        .unwrap();
+        (rect, term.backend().buffer().clone())
+    }
+
+    /// A UiData with an empty history, for the no-tab-strip cases.
+    fn no_tab_data<'a>(snap: &'a Snapshot, help: bool, focus: u8) -> UiData<'a> {
+        UiData {
+            snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help,
+            attempts: &[],
+            history: vec![],
+            history_tab: 0,
+            focus,
+        }
+    }
+
+    /// render_capture's hit rect lines up with the drawn tabs at both a
+    /// dashboard and a fallback size: the first and last cell of every
+    /// label select its series, while the HISTORY word, a stats-tail
+    /// cell, and the row below the head select nothing. Click coordinates
+    /// come from the rendered buffer and the returned rect — never
+    /// hardcoded positions.
+    #[test]
+    fn test_render_capture_hit_dashboard_and_fallback() {
+        let doc = StatusDoc::parse(br#"{"ready":true,"instance":{"model":"m"}}"#).unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            port: Some(8000),
+            ..Default::default()
+        };
+        let sel = 2; // GPU selected: exercises the bracketed tab.
+        let history = HISTORY_LABELS
+            .iter()
+            .map(|&l| SeriesView {
+                label: l,
+                kind: SeriesKind::Count,
+                values: vec![Some(1.0), Some(2.0)],
+            })
+            .collect::<Vec<_>>();
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history,
+            history_tab: sel,
+            focus: 0,
+        };
+        for (w, h) in [(130u16, 40u16), (80, 24)] {
+            let (rect, buffer) = capture_at(w, h, &data);
+            let rect = rect.unwrap_or_else(|| panic!("no hit rect at {w}x{h}"));
+            let line: String = (rect.x..rect.x + rect.width)
+                .map(|x| buffer[(x, rect.y)].symbol())
+                .collect();
+            for (i, &label) in HISTORY_LABELS.iter().enumerate() {
+                let start = line
+                    .find(label)
+                    .unwrap_or_else(|| panic!("{label} missing at {w}x{h}: {line:?}"));
+                let end = start + label.chars().count() - 1;
+                for col in [start, end] {
+                    assert_eq!(
+                        history_tab_hit(rect, rect.x + col as u16, rect.y, &HISTORY_LABELS, sel),
+                        Some(i),
+                        "click on {label} (col {col}) at {w}x{h} should select tab {i}"
+                    );
+                }
+            }
+            // The HISTORY word, a cell past the last tab (the stats
+            // tail), and the row below the head never select a tab.
+            assert_eq!(
+                history_tab_hit(rect, rect.x + 3, rect.y, &HISTORY_LABELS, sel),
+                None,
+                "HISTORY word at {w}x{h}"
+            );
+            let tail_col = line.find("MEM").expect("MEM tab") + "MEM".len();
+            assert_eq!(
+                history_tab_hit(rect, rect.x + tail_col as u16, rect.y, &HISTORY_LABELS, sel),
+                None,
+                "stats-tail cell at {w}x{h}"
+            );
+            assert_eq!(
+                history_tab_hit(rect, rect.x + 10, rect.y + 1, &HISTORY_LABELS, sel),
+                None,
+                "row below the head at {w}x{h}"
+            );
+        }
+    }
+
+    /// render_capture returns no hit rect whenever the tab strip is not
+    /// drawn: help, a focus pane, not-found, a too-small terminal, or an
+    /// empty history (render_history then draws nothing).
+    #[test]
+    fn test_render_capture_no_rect_without_tabs() {
+        let doc = StatusDoc::parse(br#"{"ready":true}"#).unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            port: Some(8000),
+            ..Default::default()
+        };
+        let no_port = Snapshot {
+            port: None,
+            ..Default::default()
+        };
+        assert!(
+            capture_at(130, 40, &no_tab_data(&snap, true, 0))
+                .0
+                .is_none(),
+            "help mode"
+        );
+        assert!(
+            capture_at(130, 40, &no_tab_data(&snap, false, 1))
+                .0
+                .is_none(),
+            "focus pane"
+        );
+        assert!(
+            capture_at(130, 40, &no_tab_data(&no_port, false, 0))
+                .0
+                .is_none(),
+            "not-found"
+        );
+        assert!(
+            capture_at(10, 3, &no_tab_data(&snap, false, 0)).0.is_none(),
+            "tiny terminal"
+        );
+        assert!(
+            capture_at(130, 40, &no_tab_data(&snap, false, 0))
+                .0
+                .is_none(),
+            "empty history has no phantom hit rect"
+        );
+    }
+
+    /// splash-btop and the ready/status line start at the same left
+    /// column — the flush-left column the dashboard uses — in both the
+    /// ready and the status-unavailable states.
+    #[test]
+    fn test_header_lines_share_left_column() {
+        let column_of = |buf: &ratatui::buffer::Buffer, y: u16| -> usize {
+            let line: String = (0..120).map(|x| buf[(x, y)].symbol()).collect();
+            line.find(|c: char| !c.is_whitespace()).unwrap_or(120)
+        };
+        let render_cols = |snap: Snapshot| {
+            let data = UiData {
+                snap: &snap,
+                theme: &THEMES[0],
+                color: false,
+                interval: 1.0,
+                help: false,
+                attempts: &[],
+                history: vec![],
+                history_tab: 0,
+                focus: 0,
+            };
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 2)).unwrap();
+            term.draw(|f| render_header(f, &data, f.area())).unwrap();
+            let buf = term.backend().buffer().clone();
+            (column_of(&buf, 0), column_of(&buf, 1))
+        };
+        // Ready state: line 1 "splash-btop …", line 2 "ready …".
+        let doc = StatusDoc::parse(br#"{"ready":true,"instance":{"model":"m"}}"#).unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            port: Some(8000),
+            ..Default::default()
+        };
+        let (l1, l2) = render_cols(snap);
+        assert_eq!(
+            l1, l2,
+            "ready-state header lines start at different columns"
+        );
+        assert_eq!(l1, 0, "the header is flush-left");
+        // Status-unavailable state: line 2 "status unavailable: …".
+        let snap = Snapshot {
+            port: Some(8000),
+            fetch_error: Some("conn refused".to_string()),
+            ..Default::default()
+        };
+        let (l1, l2) = render_cols(snap);
+        assert_eq!(
+            l1, l2,
+            "error-state header lines start at different columns"
+        );
+        assert_eq!(l1, 0);
+    }
+
+    /// A short terminal degrades the SERVER section to its two-line
+    /// summary instead of dropping it: the loop's tick and today's
+    /// counts — the server's vital signs — survive.
+    #[test]
+    fn test_short_terminal_keeps_server_summary() {
+        let doc = StatusDoc::parse(br#"{"loop":{"max_tick_ms":1200},"requests":{"submitted":3}}"#)
+            .unwrap();
+        let snap = Snapshot {
+            port: Some(8000),
+            status: Some(doc),
+            ..Default::default()
+        };
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: false,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: vec![],
+            history_tab: 0,
+            focus: 0,
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        term.draw(|frame| render(frame, &data)).unwrap();
+        let buffer = term.backend().buffer().clone();
+        let content: String = (0..24u16)
+            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            content.contains("SERVER"),
+            "the summary survives: {content:?}"
+        );
+        assert!(
+            content.contains("tick 1.2 s"),
+            "the loop health survives: {content:?}"
+        );
+    }
+
     /// order (title > active > counters > finished) and shows what it
     /// dropped instead of silently clipping the ledger away.
     #[test]

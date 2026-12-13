@@ -24,9 +24,12 @@ use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
 use ratatui::{
     backend::{CrosstermBackend, TestBackend},
+    layout::Rect,
     Terminal,
 };
 
@@ -425,52 +428,52 @@ impl App {
             attempts: &self.last_attempts,
             history: vec![
                 SeriesView {
-                    label: "DECODE",
+                    label: ui::HISTORY_LABELS[0],
                     kind: SeriesKind::Speed,
                     values: self.history.values(|s| s.decode_tps),
                 },
                 SeriesView {
-                    label: "PREFILL",
+                    label: ui::HISTORY_LABELS[1],
                     kind: SeriesKind::Speed,
                     values: self.history.values(|s| s.prefill_tps),
                 },
                 SeriesView {
-                    label: "GPU",
+                    label: ui::HISTORY_LABELS[2],
                     kind: SeriesKind::Load,
                     values: self.history.values(|s| s.gpu),
                 },
                 SeriesView {
-                    label: "CPU",
+                    label: ui::HISTORY_LABELS[3],
                     kind: SeriesKind::Load,
                     values: self.history.values(|s| s.cpu),
                 },
                 SeriesView {
-                    label: "RAM",
+                    label: ui::HISTORY_LABELS[4],
                     kind: SeriesKind::Load,
                     values: self.history.values(|s| s.ram),
                 },
                 SeriesView {
-                    label: "CACHE",
+                    label: ui::HISTORY_LABELS[5],
                     kind: SeriesKind::Hit,
                     values: self.history.values(|s| s.cache_hit),
                 },
                 SeriesView {
-                    label: "TTFT",
+                    label: ui::HISTORY_LABELS[6],
                     kind: SeriesKind::Time,
                     values: self.history.values(|s| s.ttft_ms),
                 },
                 SeriesView {
-                    label: "ITL",
+                    label: ui::HISTORY_LABELS[7],
                     kind: SeriesKind::Time,
                     values: self.history.values(|s| s.itl_ms),
                 },
                 SeriesView {
-                    label: "QUEUE",
+                    label: ui::HISTORY_LABELS[8],
                     kind: SeriesKind::Count,
                     values: self.history.values(|s| s.queue),
                 },
                 SeriesView {
-                    label: "MEM",
+                    label: ui::HISTORY_LABELS[9],
                     kind: SeriesKind::Load,
                     values: self.history.values(|s| s.mem_frac),
                 },
@@ -545,6 +548,15 @@ impl App {
                                                                       // Draw only when something changed: a tick, a state-changing key,
                                                                       // or a resize. Idle polls must not cycle the cursor.
         let mut needs_draw = true;
+        // The HISTORY head line's rect from the latest draw — the tab
+        // strip's hit region for mouse clicks. None until the first draw
+        // and in modes without a tab strip (help, focus, not-found).
+        let mut history_head: Option<Rect> = None;
+        // Size the history ring to the terminal width so the chart's bars
+        // span the panel on wide terminals; growth keeps the 120-sample
+        // floor and any samples already buffered.
+        let (term_width, _) = crossterm::terminal::size().unwrap_or((100, 40));
+        self.history.grow(term_width as usize);
         loop {
             if QUIT.load(Ordering::Relaxed) {
                 return Ok(());
@@ -604,7 +616,36 @@ impl App {
                             _ => {}
                         }
                     }
-                    Event::Resize(_, _) => needs_draw = true,
+                    Event::Resize(columns, _) => {
+                        // Widen the ring to the new terminal width so the
+                        // chart keeps spanning after a resize; existing
+                        // samples are preserved.
+                        self.history.grow(columns as usize);
+                        needs_draw = true;
+                    }
+                    // Only a left-button press on a HISTORY tab acts: it
+                    // selects that series. Every other mouse event —
+                    // right/middle buttons, drags, scrolls, and clicks
+                    // that miss the tabs — is ignored, so a click never
+                    // fires a key-action equivalent.
+                    Event::Mouse(mouse)
+                        if mouse.kind == MouseEventKind::Down(MouseButton::Left) =>
+                    {
+                        if let Some(head) = history_head {
+                            if let Some(idx) = ui::history_tab_hit(
+                                head,
+                                mouse.column,
+                                mouse.row,
+                                &ui::HISTORY_LABELS,
+                                self.history_tab,
+                            ) {
+                                if idx != self.history_tab {
+                                    self.history_tab = idx;
+                                    needs_draw = true;
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -614,9 +655,9 @@ impl App {
                 needs_draw = true;
             }
             if needs_draw {
+                let data = self.ui_data();
                 terminal.draw(|frame| {
-                    let data = self.ui_data();
-                    ui::render(frame, &data);
+                    history_head = ui::render_capture(frame, &data);
                 })?;
                 needs_draw = false;
             }
