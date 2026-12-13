@@ -5,7 +5,9 @@
 
 use sysinfo::System;
 
-#[derive(Debug, Default, Clone, Copy)]
+// Clone, not Copy: per_core_cpu carries a Vec, and a sample is handed
+// around by value once per tick.
+#[derive(Debug, Default, Clone)]
 pub struct Usage {
     /// 0...1 fraction of all cores' time spent busy.
     pub cpu: Option<f64>,
@@ -13,6 +15,14 @@ pub struct Usage {
     pub gpu: Option<f64>,
     pub memory_used: Option<u64>,
     pub memory_total: Option<u64>,
+    /// Swap bytes in use and configured; a total of 0 reads as no swap.
+    pub swap_used: Option<u64>,
+    pub swap_total: Option<u64>,
+    /// 1/5/15-minute load averages, as libc's getloadavg reports them.
+    pub load_avg: Option<(f64, f64, f64)>,
+    /// Per-core busy fractions (0...1 each), one entry per core; empty
+    /// on the first sample, like `cpu` — there is no baseline yet.
+    pub per_core_cpu: Vec<f64>,
 }
 
 pub struct SysMon {
@@ -42,22 +52,25 @@ impl SysMon {
         self.system.refresh_cpu_usage();
         self.system.refresh_memory();
         // sysinfo's cpu_usage() is a 0...100 percentage per CPU; Usage
-        // carries a 0...1 fraction.
-        let cpu = if self.first {
-            self.first = false;
+        // carries a 0...1 fraction. The first sample has no baseline to
+        // difference against: no overall figure and no per-core ones.
+        let first = self.first;
+        self.first = false;
+        let cpus = self.system.cpus();
+        let no_baseline = first || cpus.is_empty();
+        let cpu = if no_baseline {
             None
         } else {
-            let cpus = self.system.cpus();
-            if cpus.is_empty() {
-                None
-            } else {
-                Some(
-                    cpus.iter().map(|c| c.cpu_usage() as f64).sum::<f64>()
-                        / cpus.len() as f64
-                        / 100.0,
-                )
-            }
+            Some(cpus.iter().map(|c| c.cpu_usage() as f64).sum::<f64>() / cpus.len() as f64 / 100.0)
         };
+        let per_core_cpu = if no_baseline {
+            Vec::new()
+        } else {
+            cpus.iter()
+                .map(|c| (c.cpu_usage() as f64 / 100.0).clamp(0.0, 1.0))
+                .collect()
+        };
+        let load = System::load_average();
         Usage {
             cpu,
             gpu: {
@@ -74,6 +87,11 @@ impl SysMon {
             },
             memory_used: Some(self.system.used_memory()),
             memory_total: Some(self.system.total_memory()),
+            // refresh_memory() already ran with everything, swap included.
+            swap_used: Some(self.system.used_swap()),
+            swap_total: Some(self.system.total_swap()),
+            load_avg: Some((load.one, load.five, load.fifteen)),
+            per_core_cpu,
         }
     }
 }
@@ -321,6 +339,37 @@ mod tests {
         );
         assert!(u.memory_used.unwrap() > 0);
         assert!(u.memory_total.unwrap() > 0);
+    }
+
+    /// A fresh Usage is empty-safe: no readings at all, every field
+    /// None or empty.
+    #[test]
+    fn test_usage_default_is_empty() {
+        let u = Usage::default();
+        assert!(u.cpu.is_none() && u.gpu.is_none());
+        assert!(u.memory_used.is_none() && u.memory_total.is_none());
+        assert!(u.swap_used.is_none() && u.swap_total.is_none());
+        assert!(u.load_avg.is_none());
+        assert!(u.per_core_cpu.is_empty());
+    }
+
+    /// The second sample fills the host extras: one per-core fraction
+    /// per core, the swap totals, and finite load averages.
+    #[test]
+    fn test_sample_fills_host_extras() {
+        let mut m = SysMon::new();
+        let first = m.sample();
+        assert!(first.per_core_cpu.is_empty());
+        assert!(first.load_avg.is_some());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let u = m.sample();
+        assert_eq!(u.per_core_cpu.len(), m.system.cpus().len());
+        for v in &u.per_core_cpu {
+            assert!((0.0..=1.0).contains(v), "per-core out of range: {v}");
+        }
+        assert!(u.swap_used.is_some() && u.swap_total.is_some());
+        let (one, five, fifteen) = u.load_avg.expect("load averages");
+        assert!(one.is_finite() && five.is_finite() && fifteen.is_finite());
     }
 
     #[test]

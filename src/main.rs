@@ -13,6 +13,7 @@ mod harness;
 mod history;
 mod http;
 mod logtail;
+mod procstats;
 mod procutil;
 mod snapshot;
 mod status;
@@ -39,6 +40,7 @@ use crate::client::ModelInfo;
 use crate::discovery::{Attempt, Discovered};
 use crate::history::{History, Sample};
 use crate::logtail::RequestLog;
+use crate::procstats::{ProcSampler, ProcStats};
 use crate::snapshot::Snapshot;
 use crate::sysmon::{SysMon, Usage};
 use crate::today::Today;
@@ -87,7 +89,7 @@ options:
   --version          print the version
 
 keys:
-  q quit · r refresh · t theme · Tab graph · 1/2/3/4 focus · j/k move ·
+  q quit · r refresh · t theme · Tab graph · 1/2/3/4/5 focus · j/k move ·
   Enter details · 0 back · space pause · +/- zoom history · ? help
 
 discovery order: --port (forces it), $SPLASH_PORT, splash's
@@ -192,6 +194,11 @@ struct App {
     last_attempts: Vec<Attempt>,
     today: Today,
     usage: Usage,
+    /// Samples the server's process tree; splash's engine child carries
+    /// the real memory and CPU, so the pid alone would understate it.
+    proc_sampler: ProcSampler,
+    /// The latest tree reading; None while the server is down.
+    process: Option<ProcStats>,
     harness_states: Vec<(String, String, harness::HarnessConfigState)>,
     snap: Snapshot,
     /// Alert engine: which alerts are active, and the counter baselines
@@ -269,6 +276,8 @@ impl App {
             last_attempts: Vec::new(),
             today: Today::load(),
             usage: Usage::default(),
+            proc_sampler: ProcSampler::new(),
+            process: None,
             harness_states: Vec::new(),
             snap: Snapshot::default(),
             alert_state: AlertState::new(),
@@ -376,6 +385,11 @@ impl App {
 
         // 2. Host load for this tick: CPU, GPU and memory.
         self.usage = self.sysmon.sample();
+
+        // The server's process tree: its descendants carry the real
+        // memory and CPU, so sample the pid's tree, not just the pid.
+        let server_pid = self.server.as_ref().and_then(|s| s.doc.server_pid());
+        self.process = self.proc_sampler.sample(server_pid);
 
         // 3. Harness configuration states, then coding-agent sessions.
         self.harness_states = self
@@ -499,7 +513,8 @@ impl App {
             log_finished: self.logtail.finished().to_vec(),
             log_open: self.logtail.open(),
             log_events: self.logtail.events().to_vec(),
-            usage: self.usage,
+            usage: self.usage.clone(),
+            process: self.process.clone(),
             // tick() fills this right after building the snapshot, via
             // the alert engine's evaluate().
             alerts: Vec::new(),
@@ -811,6 +826,10 @@ impl App {
                             }
                             KeyCode::Char('4') => {
                                 self.focus = 4;
+                                needs_draw = true;
+                            }
+                            KeyCode::Char('5') => {
+                                self.focus = 5;
                                 needs_draw = true;
                             }
                             KeyCode::Char('j') | KeyCode::Down => {
