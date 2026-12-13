@@ -2214,8 +2214,12 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
         let limit = ttfts
             .get(ttfts.len() / 2)
             .map(|median| (*median * 3.0).max(10.0));
+        // The columns the shown rows share, sized to this pane: computed
+        // once, so every row's cells start at one place and columns no
+        // row fills stay out of the row entirely.
+        let plan = RequestPlan::fit(&shown, col);
         for r in shown {
-            let mut line = log_request_line(data, r, limit);
+            let mut line = log_request_line(data, r, &plan, limit);
             ellipsize_line(&mut line, col);
             if selected == r.request_id {
                 mark_selected(&mut line);
@@ -2288,99 +2292,200 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
     frame.render_widget(Paragraph::new(out).wrap(Wrap { trim: true }), area);
 }
 
-/// One finished request as a row of fixed-width cells: a request the log
-/// reports without a field — most Done lines carry no input tokens —
-/// never shifts the cells behind it. `ttft_limit` flags a stall: a TTFT
-/// past it wears warn where the rest stay muted.
-fn log_request_line<'a>(data: &UiData, r: &LogRequest, ttft_limit: Option<f64>) -> Line<'a> {
+/// The finished row's id and state columns, always kept whatever the
+/// pane width: the id padded to nine, the done/retry state to seven.
+const REQ_ID_W: usize = 9;
+const REQ_STATE_W: usize = 7;
+
+/// One optional cell of a finished-request row, in display order. The
+/// drop order when the pane is too narrow runs from the least important
+/// end: cyc, then dedup, then cached%, then in — the essentials (out,
+/// TTFT, tok/s, took) and the id/state columns survive every width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReqCol {
+    In,
+    Cached,
+    Dedup,
+    Out,
+    Ttft,
+    TokS,
+    Cyc,
+    Took,
+}
+
+impl ReqCol {
+    const ALL: [ReqCol; 8] = [
+        ReqCol::In,
+        ReqCol::Cached,
+        ReqCol::Dedup,
+        ReqCol::Out,
+        ReqCol::Ttft,
+        ReqCol::TokS,
+        ReqCol::Cyc,
+        ReqCol::Took,
+    ];
+
+    /// The widest a cell of this column ever runs: the longest text a
+    /// Done line can carry, so one pathological value cannot blow the
+    /// row out.
+    fn cap(self) -> usize {
+        match self {
+            ReqCol::In => 9,
+            ReqCol::Cached => 12,
+            ReqCol::Dedup => 12,
+            ReqCol::Out => 10,
+            ReqCol::Ttft => 12,
+            ReqCol::TokS => 13,
+            ReqCol::Cyc => 10,
+            ReqCol::Took => 12,
+        }
+    }
+
+    /// The cell's text for one row: None when the row carries no value
+    /// for the field. `tok_w` right-aligns the tok/s numbers so their
+    /// unit suffixes line up down the column.
+    fn cell(self, r: &LogRequest, tok_w: usize) -> Option<String> {
+        match self {
+            ReqCol::In => r
+                .input
+                .map(|v| format!("in {}", formatters::tokens(Some(v as f64)))),
+            ReqCol::Cached => match (r.input.filter(|v| *v > 0), r.cached) {
+                (Some(input), Some(cached)) => {
+                    let frac = (cached as f64 / input as f64).clamp(0.0, 1.0);
+                    Some(format!(
+                        "cached {}%",
+                        formatters::pct(Some(frac * 100.0), 0)
+                    ))
+                }
+                _ => None,
+            },
+            ReqCol::Dedup => r
+                .deduplicated
+                .map(|v| format!("dedup {}", formatters::tokens(Some(v as f64)))),
+            ReqCol::Out => r
+                .output
+                .map(|v| format!("out {}", formatters::tokens(Some(v as f64)))),
+            ReqCol::Ttft => r
+                .ttft_seconds
+                .map(|v| format!("TTFT {}", formatters::seconds(Some(v)))),
+            ReqCol::TokS => r
+                .tokens_per_second
+                .map(|v| format!("{:>w$} tok/s", formatters::int(Some(v)), w = tok_w.max(1))),
+            ReqCol::Cyc => r.tokens_per_cycle.map(|v| format!("{v:.1} cyc")),
+            ReqCol::Took => r
+                .estimated_seconds()
+                .map(|s| format!("took {}", formatters::duration(s))),
+        }
+    }
+}
+
+/// The column plan one render's finished rows share: the optional
+/// columns at least one shown row fills, each at the width the widest
+/// shown value needs (capped, plus its trailing separator space), and
+/// the number width the tok/s cells align against. Computed once per
+/// render, so every row's cells start at one place — and a column no
+/// shown row fills is not drawn at all, leaving no blank gap for fields
+/// this server's log simply does not carry.
+struct RequestPlan {
+    cols: Vec<(ReqCol, usize)>,
+    tok_w: usize,
+}
+
+impl RequestPlan {
+    /// The plan for the rows actually shown in a pane `width` columns
+    /// wide. When the rows still do not fit, columns drop from the least
+    /// important end — cyc, then dedup, then cached%, then in — before
+    /// anything is ever clipped; the caller ellipsizes only what is left.
+    fn fit(rows: &[&LogRequest], width: usize) -> RequestPlan {
+        let tok_w = rows
+            .iter()
+            .filter_map(|r| r.tokens_per_second)
+            .map(|t| formatters::int(Some(t)).chars().count())
+            .max()
+            .unwrap_or(0);
+        let mut cols: Vec<(ReqCol, usize)> = Vec::new();
+        for col in ReqCol::ALL {
+            let longest = rows
+                .iter()
+                .filter_map(|r| col.cell(r, tok_w))
+                .map(|t| t.chars().count())
+                .max();
+            let Some(longest) = longest else { continue };
+            cols.push((col, longest.min(col.cap()) + 1));
+        }
+        let mut total = REQ_ID_W + REQ_STATE_W;
+        for (_, w) in &cols {
+            total += w;
+        }
+        for drop in [ReqCol::Cyc, ReqCol::Dedup, ReqCol::Cached, ReqCol::In] {
+            if total <= width {
+                break;
+            }
+            if let Some(pos) = cols.iter().position(|(c, _)| *c == drop) {
+                total -= cols[pos].1;
+                cols.remove(pos);
+            }
+        }
+        RequestPlan { cols, tok_w }
+    }
+}
+
+/// One finished request as a row of the plan's columns: a cell per
+/// column the shown rows share, blank at full width when this row lacks
+/// the field — so every column starts at one place on every row.
+/// `ttft_limit` flags a stall: a TTFT past it wears warn where the rest
+/// stay muted.
+fn log_request_line<'a>(
+    data: &UiData,
+    r: &LogRequest,
+    plan: &RequestPlan,
+    ttft_limit: Option<f64>,
+) -> Line<'a> {
     let p = data.theme;
+    let id = r
+        .request_id
+        .map(|id| format!("#{id}"))
+        .unwrap_or_else(|| "#—".to_string());
     let mut spans = vec![
         Span::styled(
-            format!(
-                "{:<9}",
-                r.request_id
-                    .map(|id| format!("#{id}"))
-                    .unwrap_or_else(|| "#—".to_string())
-            ),
+            format!("{id:<w$}", w = REQ_ID_W),
             data.style(p.muted, false),
         ),
         Span::styled(
-            format!("{:<7}", if r.retried { "retry " } else { "done  " }),
+            format!(
+                "{:<w$}",
+                if r.retried { "retry " } else { "done  " },
+                w = REQ_STATE_W
+            ),
             data.style(if r.retried { p.warn } else { p.ok }, false),
         ),
     ];
-    // A cell is its text padded to the column — blank at full width when
-    // the field is missing — so every column starts at one place on every
-    // row, whatever the log reported.
-    let mut cell = |text: String, width: usize, style: Style| {
-        spans.push(Span::styled(format!("{text:<width$}"), style));
-    };
-    // Input tokens and the cache reuse they bought: `in 93.2K` with the
-    // cached share beside it, `dedup` for the prompt's deduplicated
-    // tokens.
-    cell(
-        r.input
-            .map(|v| format!("in {}", formatters::tokens(Some(v as f64))))
-            .unwrap_or_default(),
-        9,
-        data.style(p.label, false),
-    );
-    let cached_text = match (r.input.filter(|v| *v > 0), r.cached) {
-        (Some(input), Some(cached)) => {
-            let frac = (cached as f64 / input as f64).clamp(0.0, 1.0);
-            format!("cached {}%", formatters::pct(Some(frac * 100.0), 0))
-        }
-        _ => String::new(),
-    };
-    cell(cached_text, 12, data.style(p.muted, false));
-    cell(
-        r.deduplicated
-            .map(|v| format!("dedup {}", formatters::tokens(Some(v as f64))))
-            .unwrap_or_default(),
-        12,
-        data.style(p.muted, false),
-    );
-    cell(
-        r.output
-            .map(|v| format!("out {}", formatters::tokens(Some(v as f64))))
-            .unwrap_or_default(),
-        10,
-        data.style(p.muted, false),
-    );
-    let (ttft_text, ttft_style) = match (r.ttft_seconds, ttft_limit) {
-        (Some(t), Some(limit)) if t > limit => (
-            format!("TTFT {}", formatters::seconds(Some(t))),
-            data.style(p.warn, false),
-        ),
-        (Some(t), _) => (
-            format!("TTFT {}", formatters::seconds(Some(t))),
-            data.style(p.muted, false),
-        ),
-        (None, _) => (String::new(), data.style(p.muted, false)),
-    };
-    cell(ttft_text, 12, ttft_style);
-    match r.tokens_per_second {
-        Some(tps) => cell(
-            format!("{:>6} tok/s", formatters::int(Some(tps))),
-            13,
-            data.style(p.accent, false),
-        ),
-        None => cell(String::new(), 13, data.style(p.muted, false)),
-    };
-    cell(
-        r.tokens_per_cycle
-            .map(|v| format!("{v:.1} cyc"))
-            .unwrap_or_default(),
-        10,
-        data.style(p.muted, false),
-    );
-    cell(
-        r.estimated_seconds()
-            .map(|s| format!("took {}", formatters::duration(s)))
-            .unwrap_or_default(),
-        12,
-        data.style(p.muted, false),
-    );
+    for (col, w) in &plan.cols {
+        let text = col.cell(r, plan.tok_w).unwrap_or_default();
+        let style = match col {
+            ReqCol::In => data.style(p.label, false),
+            ReqCol::Ttft => {
+                let color = match (r.ttft_seconds, ttft_limit) {
+                    (Some(t), Some(limit)) if t > limit => p.warn,
+                    _ => p.muted,
+                };
+                data.style(color, false)
+            }
+            ReqCol::TokS => data.style(p.accent, false),
+            ReqCol::Cached | ReqCol::Dedup | ReqCol::Out | ReqCol::Cyc | ReqCol::Took => {
+                data.style(p.muted, false)
+            }
+        };
+        // A value past the column's cap is cut with an ellipsis; the plan
+        // keeps every other cell's text within its width.
+        let text = if text.chars().count() + 1 > *w {
+            let cut: String = text.chars().take(w.saturating_sub(2)).collect();
+            format!("{cut}…")
+        } else {
+            text
+        };
+        spans.push(Span::styled(format!("{text:<w$}"), style));
+    }
     Line::from(spans)
 }
 
@@ -5126,6 +5231,174 @@ mod tests {
                 .unwrap_or_else(|| panic!("{col} on #3: {row3:?}"));
             assert_eq!(c4, c3, "{col} column shifts between rows");
         }
+    }
+
+    /// A pane whose log carries no input tokens — the shape this
+    /// server's log has: the in/cached columns are not drawn at all,
+    /// so no blank gap opens after the state column, and the trailing
+    /// cells stay visible down to an 80-column pane.
+    #[test]
+    fn test_no_input_rows_drop_in_and_cached_columns() {
+        let row = |id: i64, ttft: f64| LogRequest {
+            request_id: Some(id),
+            is_started: false,
+            clock: None,
+            deduplicated: Some(512),
+            output: Some(489),
+            ttft_seconds: Some(ttft),
+            tokens_per_second: Some(85.5),
+            tokens_per_cycle: Some(3.2),
+            ..Default::default()
+        };
+        let snap = Snapshot {
+            port: Some(8000),
+            log_path: Some(std::path::PathBuf::from("/tmp/server.log")),
+            log_finished: vec![row(2, 158.6), row(4, 2.7)],
+            ..Default::default()
+        };
+        for (width, height) in [(120, 30), (100, 24), (80, 24)] {
+            let data = pane_data(&snap, 2, ViewState::default(), false);
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+            term.draw(|frame| render_requests(frame, &data, frame.area()))
+                .unwrap();
+            let buffer = term.backend().buffer().clone();
+            let content = (0..height)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !content.contains("cached"),
+                "{width}: the cached column must not be drawn: {content:?}"
+            );
+            let row_line = content.lines().find(|l| l.contains("#2")).expect("#2");
+            // No blank gap: the first data column follows the state
+            // column within a few spaces — the blank in/cached columns
+            // used to cost 21.
+            let state_end = row_line.find("done").expect("state") + "done".len();
+            let first_col = ["dedup", "out", "TTFT"]
+                .iter()
+                .filter_map(|needle| row_line.find(needle))
+                .min()
+                .expect("a data column");
+            assert!(
+                first_col <= state_end + 6,
+                "{width}: the row opens with a blank gap: {row_line:?}"
+            );
+            // The trailing cells survive to the narrowest pane.
+            assert!(
+                content.contains("took"),
+                "{width}: took is clipped: {content:?}"
+            );
+            assert!(content.contains("cyc"), "{width}: cyc is clipped");
+        }
+    }
+
+    /// Every field present at 160 columns: all eight optional columns
+    /// draw, at their own widths, nothing clipped.
+    #[test]
+    fn test_all_fields_present_at_wide_width() {
+        let snap = Snapshot {
+            port: Some(8000),
+            log_path: Some(std::path::PathBuf::from("/tmp/server.log")),
+            log_finished: vec![LogRequest {
+                request_id: Some(31),
+                is_started: false,
+                clock: Some("13:56:28".into()),
+                input: Some(93_200),
+                cached: Some(56_852),
+                deduplicated: Some(384),
+                output: Some(1234),
+                ttft_seconds: Some(2.7),
+                tokens_per_second: Some(90.7),
+                tokens_per_cycle: Some(3.1),
+                retried: false,
+            }],
+            ..Default::default()
+        };
+        let data = pane_data(&snap, 2, ViewState::default(), false);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 12)).unwrap();
+        term.draw(|frame| render_requests(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let content = (0..12u16)
+            .map(|y| {
+                (0..160u16)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let row_line = content.lines().find(|l| l.contains("#31")).expect("#31");
+        for needle in [
+            "in 93.2K",
+            "cached 61%",
+            "dedup 384",
+            "out 1.2K",
+            "TTFT 2.7s",
+            "91 tok/s",
+            "3.1 cyc",
+            "took 16s",
+        ] {
+            assert!(row_line.contains(needle), "{needle} missing: {row_line:?}");
+        }
+        assert!(!content.contains('…'), "nothing is clipped: {content:?}");
+    }
+
+    /// A pane too narrow for every column: they drop from the least
+    /// important end — cyc, then dedup, then cached%, then in — and the
+    /// essentials (out, TTFT, tok/s, took) survive whole, unclipped.
+    #[test]
+    fn test_narrow_pane_drops_least_important_columns() {
+        let snap = Snapshot {
+            port: Some(8000),
+            log_path: Some(std::path::PathBuf::from("/tmp/server.log")),
+            log_finished: vec![LogRequest {
+                request_id: Some(31),
+                is_started: false,
+                clock: Some("13:56:28".into()),
+                input: Some(93_200),
+                cached: Some(56_852),
+                deduplicated: Some(384),
+                output: Some(1234),
+                ttft_seconds: Some(2.7),
+                tokens_per_second: Some(90.7),
+                tokens_per_cycle: Some(3.1),
+                retried: false,
+            }],
+            ..Default::default()
+        };
+        let data = pane_data(&snap, 2, ViewState::default(), false);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(55, 10)).unwrap();
+        term.draw(|frame| render_requests(frame, &data, frame.area()))
+            .unwrap();
+        let buffer = term.backend().buffer().clone();
+        let content = (0..10u16)
+            .map(|y| {
+                (0..55u16)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let row_line = content.lines().find(|l| l.contains("#31")).expect("#31");
+        for gone in ["in 93.2K", "cached", "dedup", "cyc"] {
+            assert!(
+                !row_line.contains(gone),
+                "{gone} should have dropped: {row_line:?}"
+            );
+        }
+        for kept in ["out 1.2K", "TTFT 2.7s", "tok/s", "took 16s"] {
+            assert!(row_line.contains(kept), "{kept} must survive: {row_line:?}");
+        }
+        assert!(
+            !row_line.contains('…'),
+            "the essentials fit, nothing clipped: {row_line:?}"
+        );
     }
 
     /// A TTFT past three times the visible rows' median — and over ten
