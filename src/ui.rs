@@ -18,63 +18,12 @@ use crate::procutil;
 use crate::rates::{trend, Trend};
 use crate::snapshot::Snapshot;
 use crate::status::StatusDoc;
-
-#[derive(Clone, Copy)]
-pub struct Palette {
-    pub name: &'static str,
-    pub accent: Color,
-    pub ok: Color,
-    pub warn: Color,
-    pub crit: Color,
-    pub muted: Color,
-    pub label: Color,
-}
-
-pub const THEMES: &[Palette] = &[
-    Palette {
-        name: "default",
-        accent: Color::Rgb(0x7D, 0xCF, 0xFF),
-        ok: Color::Rgb(0x9E, 0xCE, 0x6A),
-        warn: Color::Rgb(0xE0, 0xAF, 0x68),
-        crit: Color::Rgb(0xF7, 0x76, 0x8E),
-        muted: Color::Rgb(0x8A, 0x93, 0xB8),
-        label: Color::Rgb(0x7A, 0xA2, 0xF7),
-    },
-    Palette {
-        name: "dracula",
-        accent: Color::Rgb(0xBD, 0x93, 0xF9),
-        ok: Color::Rgb(0x50, 0xFA, 0x7B),
-        warn: Color::Rgb(0xF1, 0xFA, 0x8C),
-        crit: Color::Rgb(0xFF, 0x55, 0x55),
-        muted: Color::Rgb(0x62, 0x72, 0xA4),
-        label: Color::Rgb(0x8B, 0xE9, 0xFD),
-    },
-    Palette {
-        name: "light",
-        accent: Color::Rgb(0x09, 0x69, 0xDA),
-        ok: Color::Rgb(0x1A, 0x7F, 0x37),
-        warn: Color::Rgb(0x9A, 0x67, 0x00),
-        crit: Color::Rgb(0xCF, 0x22, 0x2E),
-        muted: Color::Rgb(0x57, 0x60, 0x6A),
-        label: Color::Rgb(0x05, 0x50, 0xAE),
-    },
-];
-
-pub fn theme_named(name: &str) -> Option<&'static Palette> {
-    THEMES.iter().find(|t| t.name == name)
-}
-
-pub fn theme_next(after: &str) -> &'static Palette {
-    let idx = THEMES.iter().position(|t| t.name == after);
-    THEMES
-        .get(idx.map(|i| (i + 1) % THEMES.len()).unwrap_or(0))
-        .unwrap_or(&THEMES[0])
-}
+use crate::theme::Palette;
 
 /// Everything the layout needs beyond the snapshot itself.
 pub struct UiData<'a> {
     pub snap: &'a Snapshot,
-    pub theme: &'static Palette,
+    pub theme: &'a Palette,
     pub color: bool,
     pub interval: f64,
     pub help: bool,
@@ -83,6 +32,9 @@ pub struct UiData<'a> {
     pub history_tab: usize,
     pub focus: u8,
     pub view: ViewState,
+    /// The open theme picker (`t`), if any. While it is open, `theme`
+    /// previews the picker's highlighted theme.
+    pub picker: Option<&'a crate::theme::Picker>,
 }
 
 /// Transient interactive view state (selection, pause, zoom, ...). `Default`
@@ -224,11 +176,11 @@ impl UiData<'_> {
     /// red when high — the gauge convention btop and splashmenubar use.
     fn level_color(&self, fraction: f64) -> Color {
         if fraction < 0.6 {
-            self.theme.ok
+            self.theme.gauge_low
         } else if fraction < 0.85 {
-            self.theme.warn
+            self.theme.gauge_mid
         } else {
-            self.theme.crit
+            self.theme.gauge_high
         }
     }
 
@@ -239,11 +191,11 @@ impl UiData<'_> {
             SeriesKind::Speed => speed_color(self.theme, value),
             SeriesKind::Hit => {
                 if value >= 0.9 {
-                    self.theme.ok
+                    self.theme.gauge_low
                 } else if value >= 0.5 {
-                    ORANGE
+                    self.theme.gauge_mid
                 } else {
-                    self.theme.crit
+                    self.theme.gauge_high
                 }
             }
             // Latency and queue depth: higher is worse, so color by
@@ -266,14 +218,49 @@ pub fn render(frame: &mut Frame, data: &UiData) {
 /// every dashboard and fallback size. None when no tabs are visible
 /// (help, not-found, a focus pane, or a terminal too small to draw).
 pub fn render_capture(frame: &mut Frame, data: &UiData) -> Option<Rect> {
+    let rect = render_screen(frame, data);
+    paint_theme_ground(frame.buffer_mut(), data);
+    rect
+}
+
+/// Lays the theme's background and default text color under everything
+/// drawn: any cell still on the terminal's default colors takes them.
+/// Done as a pass over the finished buffer so no widget (a `Clear`ed
+/// popup, a freshly built chart cell) can punch a hole in it. A theme
+/// without `bg`/`fg`, or `--no-color`, leaves the terminal's colors.
+fn paint_theme_ground(buf: &mut ratatui::buffer::Buffer, data: &UiData) {
+    if !data.color {
+        return;
+    }
+    let (bg, fg) = (data.theme.bg, data.theme.fg);
+    if bg.is_none() && fg.is_none() {
+        return;
+    }
+    for cell in buf.content.iter_mut() {
+        if let Some(bg) = bg {
+            if cell.bg == Color::Reset {
+                cell.bg = bg;
+            }
+        }
+        if let Some(fg) = fg {
+            if cell.fg == Color::Reset {
+                cell.fg = fg;
+            }
+        }
+    }
+}
+
+fn render_screen(frame: &mut Frame, data: &UiData) -> Option<Rect> {
     let area = frame.area();
     if area.width < 20 || area.height < 4 {
         return None; // too small to draw anything meaningful
     }
     if data.help {
+        // Help owns the screen; the picker never draws over it.
         render_help(frame, data, area);
-        None
-    } else if data.snap.port.is_none() {
+        return None;
+    }
+    let rect = if data.snap.port.is_none() {
         render_not_found(frame, data, area);
         None
     } else {
@@ -287,7 +274,13 @@ pub fn render_capture(frame: &mut Frame, data: &UiData) -> Option<Rect> {
         } else {
             rect
         }
+    };
+    // The theme picker rides over whatever is underneath: the
+    // dashboard stays visible while the highlighted theme previews.
+    if data.picker.is_some() {
+        render_picker(frame, data, area);
     }
+    rect
 }
 
 // MARK: - Main frame
@@ -1100,18 +1093,15 @@ fn alert_badge(data: &UiData, max: usize) -> Option<(String, Color)> {
     Some((ellipsize(&format!("▲ {text}"), max), color))
 }
 
-/// The mid-band color: orange between the healthy and the unhealthy.
-const ORANGE: Color = Color::Rgb(0xE8, 0x8A, 0x2A);
-
-/// Decode/prefill health color: 50+ tok/s green, 20+ orange, under 20
-/// red — an absolute reading, not window-relative.
+/// Decode/prefill health color: 50+ tok/s low band, 20+ mid band, under
+/// 20 high band — an absolute reading, not window-relative.
 fn speed_color(p: &Palette, v: f64) -> Color {
     if v >= 50.0 {
-        p.ok
+        p.gauge_low
     } else if v >= 20.0 {
-        ORANGE
+        p.gauge_mid
     } else {
-        p.crit
+        p.gauge_high
     }
 }
 
@@ -2088,7 +2078,7 @@ fn render_request_detail(frame: &mut Frame, data: &UiData, area: Rect, id: i64) 
     };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(data.style(p.muted, false))
+        .border_style(data.style(p.border, false))
         .title(format!(" request #{id} "));
     let inner = block.inner(block_area);
     frame.render_widget(block, block_area);
@@ -3775,7 +3765,7 @@ fn draw_overlay(
         .clamp(1, bar_h);
         let pos = (area.x + x as u16, area.y + area.height - h as u16);
         let mut cell = ratatui::buffer::Cell::new("•");
-        cell.set_style(data.style(p.accent, false));
+        cell.set_style(data.style(p.graph, false));
         buf[pos] = cell;
     }
 }
@@ -3944,7 +3934,7 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
     };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(data.style(p.muted, false))
+        .border_style(data.style(p.border, false))
         .title(" splash-btop help ");
     let inner = block.inner(block_area);
     frame.render_widget(block, block_area);
@@ -3953,7 +3943,7 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
     for (key, action) in [
         ("q", "quit"),
         ("r", "refresh now"),
-        ("t", "cycle theme (default → dracula → light)"),
+        ("t", "pick a theme (/ filters, Enter applies)"),
         ("Tab / ⇧Tab", "pick the graph; o overlays a series"),
         ("space", "pause / resume (recording continues)"),
         ("+ / -", "zoom the history window (2m → 6h)"),
@@ -3993,12 +3983,125 @@ fn render_help(frame: &mut Frame, data: &UiData, area: Rect) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+/// The theme picker (`t`): a popup docked to the right edge over the
+/// live screen — the dashboard underneath stays visible while the app
+/// previews the highlighted theme in `data.theme`. Text wears the
+/// preview's colors; each row's swatch wears that row's own palette.
+fn render_picker(frame: &mut Frame, data: &UiData, area: Rect) {
+    let Some(picker) = data.picker else {
+        return;
+    };
+    if area.width < 30 || area.height < 8 {
+        return;
+    }
+    let p = data.theme;
+    let matches = picker.matches();
+    // The empty-state message is a row too, so the popup always fits
+    // the filter line, one row, and the hint.
+    let rows = matches.len().max(1);
+    let width = area.width.min(44);
+    let height = area.height.saturating_sub(2).min(rows as u16 + 4);
+    let popup = Rect {
+        x: area.x + area.width - width,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    let selected = picker.selected();
+    let pos = if matches.is_empty() { 0 } else { selected + 1 };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(data.style(p.border, false))
+        .title(format!(" themes {pos}/{} ", matches.len()))
+        .title_style(data.style(p.accent, true));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let mut lines: Vec<Line> = Vec::new();
+    // The filter line: the query with its cursor while typing, the last
+    // query once filtering ends, or the hint that `/` starts one.
+    let filter = picker.filter();
+    let (filter_text, filter_style) = if picker.is_filtering() {
+        (format!("/ {filter}█"), data.style(p.accent, false))
+    } else if filter.is_empty() {
+        ("/ filter".to_string(), data.style(p.muted, false))
+    } else {
+        (format!("/ {filter}"), data.style(p.accent, false))
+    };
+    lines.push(Line::from(Span::styled(
+        ellipsize(&filter_text, inner.width as usize),
+        filter_style,
+    )));
+
+    // The list, scrolled statelessly — the highlight sits near the
+    // middle, so any redraw lands the same window.
+    let visible = (inner.height as usize).saturating_sub(2);
+    if matches.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  no matching theme",
+            data.style(p.muted, false),
+        )));
+    } else {
+        let offset = selected
+            .saturating_sub(visible / 2)
+            .min(matches.len().saturating_sub(visible));
+        for (i, entry) in matches.iter().skip(offset).take(visible).enumerate() {
+            let rp = &entry.palette;
+            let marked = offset + i == selected;
+            // Marker (2) + swatch (six ██ blocks = 12) + one gap cell
+            // around the swatch and before the tag; the name takes the
+            // rest. A tag that would squeeze the name to nothing drops.
+            let tag = entry.source.tag();
+            let mut name_w = (inner.width as usize).saturating_sub(16 + tag.chars().count());
+            let show_tag = name_w >= 5;
+            if !show_tag {
+                name_w = (inner.width as usize).saturating_sub(15);
+            }
+            let name: String = rp.name.chars().take(name_w).collect();
+            let mut spans = vec![if marked {
+                Span::styled("▸ ", data.style(p.accent, true))
+            } else {
+                Span::raw("  ")
+            }];
+            spans.push(Span::styled(
+                format!("{name:<name_w$}"),
+                if marked {
+                    data.style(p.accent, true)
+                } else {
+                    data.style(p.label, false)
+                },
+            ));
+            spans.push(Span::raw(" "));
+            for c in [rp.accent, rp.ok, rp.warn, rp.crit, rp.label, rp.muted] {
+                spans.push(Span::styled("██", data.style(c, false)));
+            }
+            if show_tag {
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(tag, data.style(p.muted, false)));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+    let hint = if picker.is_filtering() {
+        "type to filter · ↵ apply · esc clear"
+    } else {
+        "j/k move · ↵ apply · esc cancel"
+    };
+    lines.push(Line::from(Span::styled(
+        ellipsize(hint, inner.width as usize),
+        data.style(p.muted, false),
+    )));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::alerts::Alert;
     use crate::procstats::{ProcEntry, ProcStats};
     use crate::sysmon::Usage;
+    use crate::theme::{Entry, Picker, Source, THEMES};
 
     /// The HISTORY panel draws one chart per series: every label
     /// present and bars for the samples that exist.
@@ -4009,6 +4112,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -4088,6 +4192,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -4195,6 +4300,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -4449,6 +4555,7 @@ mod tests {
         let data = UiData {
             snap: &Snapshot::default(),
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -4483,6 +4590,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -4568,6 +4676,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -4652,6 +4761,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -4720,6 +4830,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -4802,6 +4913,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -4848,6 +4960,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -4901,6 +5014,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -4959,6 +5073,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -5009,6 +5124,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -5032,6 +5148,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -5086,6 +5203,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 0.5,
             help: false,
@@ -5200,6 +5318,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             // 26 samples span the 2m window at this interval, so the
             // chart maps them one to one onto its 26 columns.
@@ -5342,6 +5461,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -5416,6 +5536,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -5488,6 +5609,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -5543,6 +5665,7 @@ mod tests {
         UiData {
             snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help,
@@ -5580,6 +5703,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -5687,6 +5811,7 @@ mod tests {
             let data = UiData {
                 snap: &snap,
                 theme: &THEMES[0],
+                picker: None,
                 color: false,
                 interval: 1.0,
                 help: false,
@@ -5744,6 +5869,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -5786,6 +5912,7 @@ mod tests {
         let data = UiData {
             snap: &snap,
             theme: &THEMES[0],
+            picker: None,
             color: false,
             interval: 1.0,
             help: false,
@@ -5823,6 +5950,7 @@ mod tests {
         UiData {
             snap,
             theme: &THEMES[0],
+            picker: None,
             color,
             interval: 1.0,
             help: false,
@@ -6621,5 +6749,353 @@ mod tests {
             // The occupancy bar draws: the fullest bucket is a full block.
             assert!(content.contains('█'), "{w}x{h}: {content:?}");
         }
+    }
+
+    /// A painted theme's bg/fg reach every cell, even a `Clear`ed popup;
+    /// `--no-color` and unpainted themes leave the terminal's colors.
+    #[test]
+    fn test_theme_ground_fills_every_cell_including_popups() {
+        let theme = THEMES.iter().find(|t| t.name == "solarized-light").unwrap();
+        let (bg, fg) = (theme.bg.unwrap(), theme.fg.unwrap());
+        let snap = Snapshot::default();
+        let picker = crate::theme::Picker::new(
+            THEMES
+                .iter()
+                .map(|p| crate::theme::Entry {
+                    palette: p.clone(),
+                    source: crate::theme::Source::Builtin,
+                })
+                .collect(),
+            theme,
+        );
+        let render_with = |color: bool| {
+            let data = UiData {
+                snap: &snap,
+                theme,
+                picker: Some(&picker),
+                color,
+                interval: 1.0,
+                help: false,
+                attempts: &[],
+                history: vec![],
+                history_tab: 0,
+                focus: 0,
+                view: ViewState::default(),
+            };
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            term.draw(|frame| render(frame, &data)).unwrap();
+            term.backend().buffer().clone()
+        };
+        // The picker's Clear'd popup is inside this: no cell keeps the
+        // terminal's background.
+        let buf = render_with(true);
+        assert!(buf.content.iter().all(|c| c.bg == bg));
+        // Plain text takes the theme's foreground; explicit colors win.
+        assert!(buf.content.iter().any(|c| c.fg == fg && c.symbol() != " "));
+        assert!(buf.content.iter().any(|c| c.fg == theme.accent));
+        // --no-color paints nothing.
+        let plain = render_with(false);
+        assert!(plain
+            .content
+            .iter()
+            .all(|c| c.bg == Color::Reset && c.fg == Color::Reset));
+        // A theme without bg/fg leaves the terminal's colors.
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            picker: None,
+            color: true,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: vec![],
+            history_tab: 0,
+            focus: 0,
+            view: ViewState::default(),
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        term.draw(|frame| render(frame, &data)).unwrap();
+        assert!(term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .all(|c| c.bg == Color::Reset));
+    }
+
+    /// The custom palette's roles reach the frame and the color logic:
+    /// the dashboard renders with them, the help pane's outline wears
+    /// `border`, and a 0.7 load fraction lands in the `gauge_mid` band —
+    /// not the built-in warn.
+    #[test]
+    fn test_custom_palette_roles() {
+        let mut theme = THEMES[0].clone();
+        theme.border = Color::Rgb(0x01, 0x02, 0x03);
+        theme.gauge_mid = Color::Rgb(0x04, 0x05, 0x06);
+        theme.graph = Color::Rgb(0x07, 0x08, 0x09);
+        let doc = StatusDoc::parse(
+            br#"{"metrics":{"ttft_ms":{"p50":295.0,"p95":1300.0},
+                 "itl_ms":{"p50":8.5,"p95":27.2},"decode_tokens_per_second":144.0,
+                 "prefill_tokens_per_second":1339.0},
+                 "scheduler":{"queued":0,"prefill":0,"decode":0},
+                 "memory_governor":{"charged_bytes":36200000000,"limit_bytes":50800000000},
+                 "cache":{"hit_rate":0.986},
+                 "disk":{"used_bytes":8200000000,"limit_bytes":32000000000},
+                 "server":{"ane_ffn_state":"off"}}"#,
+        )
+        .unwrap();
+        let snap = Snapshot {
+            port: Some(8000),
+            status: Some(doc),
+            ..Default::default()
+        };
+        let series = |label, kind| SeriesView {
+            label,
+            kind,
+            values: (1..=20).map(|v| Some(v as f64 / 20.0)).collect(),
+        };
+        let data = UiData {
+            snap: &snap,
+            theme: &theme,
+            picker: None,
+            color: true,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: vec![
+                series("DECODE", SeriesKind::Speed),
+                series("CPU", SeriesKind::Load),
+                series("CACHE", SeriesKind::Hit),
+            ],
+            history_tab: 0,
+            focus: 0,
+            view: ViewState::default(),
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        term.draw(|frame| render(frame, &data)).unwrap();
+        // The mid band of the gradient is gauge_mid, not the built-in warn.
+        assert_eq!(data.level_color(0.7), theme.gauge_mid);
+        assert_eq!(
+            data.series_color(SeriesKind::Load, 0.7, 0.0),
+            theme.gauge_mid
+        );
+        // The help pane's outline is drawn in the palette's border role.
+        let help_data = UiData {
+            snap: &snap,
+            theme: &theme,
+            picker: None,
+            color: true,
+            interval: 1.0,
+            help: true,
+            attempts: &[],
+            history: vec![],
+            history_tab: 0,
+            focus: 0,
+            view: ViewState::default(),
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        term.draw(|frame| render(frame, &help_data)).unwrap();
+        let buffer = term.backend().buffer().clone();
+        let mut outline = None;
+        'scan: for y in 0..30u16 {
+            for x in 0..120u16 {
+                if buffer[(x, y)].fg == theme.border {
+                    outline = Some(&buffer[(x, y)]);
+                    break 'scan;
+                }
+            }
+        }
+        let outline = outline.expect("the pane outline wears the custom border color");
+        assert!(
+            matches!(outline.symbol(), "─" | "│" | "┌" | "┐" | "└" | "┘"),
+            "the border role paints a box glyph: {:?}",
+            outline.symbol()
+        );
+    }
+
+    /// A picker over the built-ins, as `t` opens it on the current
+    /// theme.
+    fn builtins_picker() -> Picker {
+        Picker::new(
+            THEMES
+                .iter()
+                .map(|p| Entry {
+                    palette: p.clone(),
+                    source: Source::Builtin,
+                })
+                .collect(),
+            &THEMES[0],
+        )
+    }
+
+    /// The picker overlays the live screen: the highlighted row is the
+    /// only one marked, and its swatch wears that theme's own colors —
+    /// here dracula's crit.
+    #[test]
+    fn test_picker_marks_selection_and_own_swatch() {
+        let mut picker = builtins_picker();
+        picker.move_by(1); // highlight dracula; the app previews it live
+        let preview = picker.highlighted().expect("a match").clone();
+        assert_eq!(preview.name, "dracula");
+        let snap = Snapshot {
+            port: Some(8000),
+            ..Default::default()
+        };
+        let data = UiData {
+            snap: &snap,
+            theme: &preview,
+            color: true,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: vec![],
+            history_tab: 0,
+            focus: 0,
+            view: ViewState::default(),
+            picker: Some(&picker),
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        term.draw(|frame| render(frame, &data)).unwrap();
+        let buffer = term.backend().buffer().clone();
+        // The header also shows the preview's name, so the picker's own
+        // rows are the ones carrying the source tag.
+        let rows: Vec<String> = (0..30)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let marked = rows
+            .iter()
+            .position(|r| r.contains("dracula") && r.contains("built-in"))
+            .expect("the dracula row is drawn");
+        assert!(
+            rows[marked].contains('▸'),
+            "the highlight marks its row: {:?}",
+            rows[marked]
+        );
+        // Scan inside the right-docked popup (width min(100, 44)) so a
+        // dashboard cell cannot answer for the swatch.
+        let left = 100u16.saturating_sub(44);
+        let crit = (left..100).any(|x| {
+            let c = &buffer[(x, marked as u16)];
+            c.fg == THEMES[1].crit && c.symbol() == "█"
+        });
+        assert!(
+            crit,
+            "the swatch shows the theme's own crit: {:?}",
+            rows[marked]
+        );
+        // The row the highlight left keeps no marker.
+        let left = rows
+            .iter()
+            .position(|r| r.contains("default") && r.contains("built-in"))
+            .expect("the default row is drawn");
+        assert!(
+            !rows[left].contains('▸'),
+            "only the selected row is marked: {:?}",
+            rows[left]
+        );
+    }
+
+    /// A list taller than the popup scrolls statelessly: with the
+    /// highlight clamped to the last theme, that row stays on screen
+    /// and the first theme scrolls away.
+    #[test]
+    fn test_picker_scrolls_to_the_highlight() {
+        let mut picker = builtins_picker();
+        picker.move_by(20); // clamps to the last theme
+        let preview = picker.highlighted().expect("a match").clone();
+        let first = picker
+            .matches()
+            .first()
+            .expect("themes")
+            .palette
+            .name
+            .clone();
+        let snap = Snapshot {
+            port: Some(8000),
+            ..Default::default()
+        };
+        let data = UiData {
+            snap: &snap,
+            theme: &preview,
+            color: true,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: vec![],
+            history_tab: 0,
+            focus: 0,
+            view: ViewState::default(),
+            picker: Some(&picker),
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
+        term.draw(|frame| render(frame, &data)).unwrap();
+        let buffer = term.backend().buffer().clone();
+        let rows: Vec<String> = (0..12)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let last = rows
+            .iter()
+            .position(|r| r.contains(&*preview.name) && r.contains("built-in"))
+            .expect("the last theme's row is on screen");
+        assert!(
+            rows[last].contains('▸'),
+            "the highlight stays marked after scrolling: {:?}",
+            rows[last]
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.contains(&*first) && r.contains("built-in")),
+            "the first theme scrolled away: {rows:?}"
+        );
+    }
+
+    /// A filter that matches nothing says so inside the picker, and the
+    /// query itself stays visible in the filter line.
+    #[test]
+    fn test_picker_filter_with_no_matches() {
+        let mut picker = builtins_picker();
+        picker.start_filter();
+        for c in "zzz".chars() {
+            picker.push_filter(c);
+        }
+        let snap = Snapshot {
+            port: Some(8000),
+            ..Default::default()
+        };
+        let data = UiData {
+            snap: &snap,
+            theme: &THEMES[0],
+            color: true,
+            interval: 1.0,
+            help: false,
+            attempts: &[],
+            history: vec![],
+            history_tab: 0,
+            focus: 0,
+            view: ViewState::default(),
+            picker: Some(&picker),
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        term.draw(|frame| render(frame, &data)).unwrap();
+        let buffer = term.backend().buffer().clone();
+        let content = buffer_text(&buffer, 100, 30);
+        assert!(
+            content.contains("no matching theme"),
+            "the empty list says so: {content:?}"
+        );
+        assert!(
+            content.contains("/ zzz"),
+            "the query stays visible: {content:?}"
+        );
     }
 }

@@ -21,6 +21,7 @@ mod snapshot;
 mod status;
 mod sysmon;
 mod term;
+mod theme;
 mod today;
 mod ui;
 
@@ -29,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::{
     backend::{CrosstermBackend, TestBackend},
@@ -68,7 +69,9 @@ struct Options {
     once: bool,
     json: bool,
     no_color: bool,
-    theme: Option<String>,
+    theme: Option<theme::Palette>,
+    /// `--theme list`: print every available theme and exit.
+    list_themes: bool,
     log: Option<String>,
     help: bool,
     version: bool,
@@ -85,13 +88,14 @@ options:
   --once             print one snapshot and exit
   --json             print one JSON snapshot and exit (for scripts)
   --no-color         disable ANSI color
-  --theme NAME       default | dracula | light (t cycles at runtime)
+  --theme NAME|FILE  a theme name, or a .json / btop .theme file; t opens
+                    the picker, --theme list shows every available theme
   --log PATH         tail this splash server log for request history
   -h, --help         this help
   --version          print the version
 
 keys:
-  q quit · r refresh · t theme · Tab graph · o overlay · 1-6 focus ·
+  q quit · r refresh · t theme picker · Tab graph · o overlay · 1-6 focus ·
   j/k move · Enter details · 0 back · space pause · +/- zoom history ·
   ? help
 
@@ -100,6 +104,7 @@ serve-<port>.json records, running splash server processes, then common
 ports. Read-only: it never changes your server or harness configuration.
 
 config: ~/.config/splash-btop/config.json (port, interval, theme)
+themes: ~/.config/splash-btop/themes/*.json, btop .theme files (see --theme list)
 ";
 
 fn parse_options(args: Vec<String>) -> Result<Options, String> {
@@ -138,7 +143,13 @@ fn parse_options(args: Vec<String>) -> Result<Options, String> {
             "--no-color" => o.no_color = true,
             "--theme" => {
                 i += 1;
-                o.theme = Some(args.get(i).ok_or("--theme needs a value")?.clone());
+                let v = args.get(i).ok_or("--theme needs a value")?;
+                if v == "list" {
+                    o.list_themes = true;
+                } else {
+                    // resolve's Err is already the user-facing message.
+                    o.theme = Some(theme::resolve(v)?);
+                }
             }
             "--log" => {
                 i += 1;
@@ -171,10 +182,25 @@ struct Frozen {
     history: Vec<SeriesView>,
 }
 
+/// What a keypress did while the theme picker was open.
+enum PickerOutcome {
+    /// The key is not a picker action; nothing changed.
+    Idle,
+    /// The picker acted — moved, filtered, previewed or cancelled; the
+    /// screen may have changed, but nothing persisted.
+    Changed,
+    /// Enter confirmed the highlighted theme: it is the app's theme now
+    /// and the caller persists it.
+    Confirmed,
+}
+
 struct App {
     opts: Options,
     config: config::AppConfig,
-    theme: &'static ui::Palette,
+    theme: theme::Palette,
+    /// The open theme picker (`t`), if any: it previews themes live as
+    /// the highlight moves; Enter confirms, cancel restores.
+    picker: Option<theme::Picker>,
     color: bool,
     interval: f64,
     forced_port: Option<u16>,
@@ -236,12 +262,13 @@ struct App {
 impl App {
     fn new(opts: Options) -> App {
         let config = config::load();
-        let theme_name = opts
+        // The flag's palette is already resolved; the config's is a name.
+        // `opts` moves into the struct below, so clone what we need out.
+        let theme = opts
             .theme
-            .as_deref()
-            .or(config.theme.as_deref())
-            .unwrap_or("default");
-        let theme = ui::theme_named(theme_name).unwrap_or(&ui::THEMES[0]);
+            .clone()
+            .or_else(|| theme::find(config.theme.as_deref().unwrap_or("default")))
+            .unwrap_or_else(|| theme::THEMES[0].clone());
         let interval = sanitize_interval(opts.interval.or(config.interval));
         let env_port = std::env::var("SPLASH_PORT")
             .ok()
@@ -271,6 +298,7 @@ impl App {
             opts,
             config,
             theme,
+            picker: None,
             color: !no_color,
             interval,
             forced_port,
@@ -676,7 +704,7 @@ impl App {
         let frozen = self.frozen.as_ref();
         UiData {
             snap: frozen.map(|f| &f.snap).unwrap_or(&self.snap),
-            theme: self.theme,
+            theme: &self.theme,
             color: self.color,
             interval: self.interval,
             help: self.help,
@@ -688,6 +716,7 @@ impl App {
             history_tab: self.history_tab,
             focus: self.focus,
             view: self.view.clone(),
+            picker: self.picker.as_ref(),
         }
     }
 
@@ -755,6 +784,95 @@ impl App {
         }
     }
 
+    // MARK: - Theme picker
+
+    /// One keypress while the picker is open: movement and filter edits
+    /// preview the highlighted theme live, Enter confirms, cancel
+    /// restores. No I/O — the run loop persists a confirmation.
+    fn picker_key(&mut self, key: KeyEvent) -> PickerOutcome {
+        let filtering = self.picker.as_ref().is_some_and(|p| p.is_filtering());
+        // Only unmodified (or Shift-only) characters append to the filter;
+        // Ctrl/Alt chords never reach it.
+        let printable = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
+        match key.code {
+            // Up/Down move in both modes; j/k, g and G move only outside
+            // filter mode, where printable characters go to the filter.
+            KeyCode::Down => self.picker_edit(|p| p.move_by(1)),
+            KeyCode::Char('j') if !filtering => self.picker_edit(|p| p.move_by(1)),
+            KeyCode::Up => self.picker_edit(|p| p.move_by(-1)),
+            KeyCode::Char('k') if !filtering => self.picker_edit(|p| p.move_by(-1)),
+            KeyCode::PageDown => self.picker_edit(|p| p.move_by(5)),
+            KeyCode::PageUp => self.picker_edit(|p| p.move_by(-5)),
+            KeyCode::Home => self.picker_edit(|p| p.first()),
+            KeyCode::Char('g') if !filtering => self.picker_edit(|p| p.first()),
+            KeyCode::End => self.picker_edit(|p| p.last()),
+            KeyCode::Char('G') if !filtering => self.picker_edit(|p| p.last()),
+            KeyCode::Char('/') if !filtering => self.picker_edit(|p| p.start_filter()),
+            KeyCode::Esc if filtering => {
+                // The first Esc clears the filter and leaves filter
+                // mode; the picker stays open.
+                self.picker_edit(|p| p.cancel_filter())
+            }
+            KeyCode::Char('t') | KeyCode::Char('q') if !filtering => {
+                self.cancel_picker();
+                PickerOutcome::Changed
+            }
+            KeyCode::Esc => {
+                self.cancel_picker();
+                PickerOutcome::Changed
+            }
+            KeyCode::Enter => {
+                // Confirm on a match; Enter on an empty filtered list
+                // cancels, like Esc.
+                let confirmed = self.picker.as_ref().and_then(|p| p.highlighted()).cloned();
+                match confirmed {
+                    Some(p) => {
+                        self.theme = p;
+                        self.picker = None;
+                        PickerOutcome::Confirmed
+                    }
+                    None => {
+                        self.cancel_picker();
+                        PickerOutcome::Changed
+                    }
+                }
+            }
+            KeyCode::Backspace if filtering => self.picker_edit(|p| p.pop_filter()),
+            KeyCode::Char(c) if filtering && printable => self.picker_edit(|p| p.push_filter(c)),
+            _ => PickerOutcome::Idle,
+        }
+    }
+
+    /// Applies a picker edit — a move or a filter change — and previews
+    /// the result: every edit deserves a redraw, so the outcome is
+    /// always Changed.
+    fn picker_edit(&mut self, edit: impl FnOnce(&mut theme::Picker)) -> PickerOutcome {
+        if let Some(picker) = self.picker.as_mut() {
+            edit(picker);
+        }
+        self.preview_theme();
+        PickerOutcome::Changed
+    }
+
+    /// The live preview: the highlighted theme restyles the app as the
+    /// picker moves. An empty filter list previews nothing.
+    fn preview_theme(&mut self) {
+        let highlighted = self.picker.as_ref().and_then(|p| p.highlighted()).cloned();
+        if let Some(p) = highlighted {
+            self.theme = p;
+        }
+    }
+
+    /// Cancelling the picker: the theme from before it opened comes
+    /// back and the overlay closes. Nothing persists.
+    fn cancel_picker(&mut self) {
+        let original = self.picker.as_ref().map(|p| p.original()).cloned();
+        if let Some(p) = original {
+            self.theme = p;
+        }
+        self.picker = None;
+    }
+
     // MARK: - Run
 
     fn run(&mut self) -> std::io::Result<()> {
@@ -801,7 +919,16 @@ impl App {
         let (width, height) = crossterm::terminal::size().unwrap_or((100, 40));
         if std::io::stdout().is_terminal() {
             let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
-            let data = self.ui_data();
+            // The snapshot stays in the shell's scrollback with no
+            // alternate screen to restore, so it must not paint the
+            // theme's background over the terminal.
+            let unpainted = theme::Palette {
+                bg: None,
+                fg: None,
+                ..self.theme.clone()
+            };
+            let mut data = self.ui_data();
+            data.theme = &unpainted;
             terminal.draw(|frame| ui::render(frame, &data))?;
             std::io::stdout().flush()?;
         } else {
@@ -847,136 +974,166 @@ impl App {
             if event::poll(timeout)? {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
-                        match key.code {
-                            KeyCode::Char('q') => return Ok(()),
-                            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                return Ok(());
-                            }
-                            KeyCode::Char('r') => {
-                                // Refresh — and resume: r jumps a paused
-                                // display back to live like space does.
-                                self.resume();
-                                last_tick = Instant::now();
-                                self.tick();
-                                self.ring_bell();
-                                needs_draw = true;
-                            }
-                            KeyCode::Char('t') => {
-                                self.theme = ui::theme_next(self.theme.name);
-                                self.config.theme = Some(self.theme.name.to_string());
-                                config::save(&self.config);
-                                needs_draw = true;
-                            }
-                            KeyCode::Char('o') => {
-                                // Cycle the chart overlay: off → GPU →
-                                // MEM → DECODE → RAM → off. The stored
-                                // value is a series index; the cycle
-                                // names the series, so a reorder of the
-                                // tabs cannot strand it.
-                                const CYCLE: [&str; 4] = ["GPU", "MEM", "DECODE", "RAM"];
-                                let next = match self.view.overlay {
-                                    None => Some(0),
-                                    Some(i) if i + 1 < CYCLE.len() => Some(i + 1),
-                                    _ => None,
-                                };
-                                self.view.overlay = next.and_then(|i| {
-                                    ui::HISTORY_LABELS.iter().position(|l| *l == CYCLE[i])
-                                });
-                                needs_draw = true;
-                            }
-                            KeyCode::Tab => {
-                                // Thirteen series, see ui_data's history vec.
-                                self.history_tab = (self.history_tab + 1) % ui::HISTORY_SERIES;
-                                needs_draw = true;
-                            }
-                            KeyCode::BackTab => {
-                                self.history_tab = (self.history_tab + ui::HISTORY_SERIES - 1)
-                                    % ui::HISTORY_SERIES;
-                                needs_draw = true;
-                            }
-                            KeyCode::Char('1') => {
-                                self.focus = 1;
-                                needs_draw = true;
-                            }
-                            KeyCode::Char('2') => {
-                                self.focus = 2;
-                                needs_draw = true;
-                            }
-                            KeyCode::Char('3') => {
-                                self.focus = 3;
-                                needs_draw = true;
-                            }
-                            KeyCode::Char('4') => {
-                                self.focus = 4;
-                                needs_draw = true;
-                            }
-                            KeyCode::Char('5') => {
-                                self.focus = 5;
-                                needs_draw = true;
-                            }
-                            KeyCode::Char('6') => {
-                                self.focus = 6;
-                                needs_draw = true;
-                            }
-                            KeyCode::Char('j') | KeyCode::Down => {
-                                self.move_selection(1);
-                                needs_draw = true;
-                            }
-                            KeyCode::Char('k') | KeyCode::Up => {
-                                self.move_selection(-1);
-                                needs_draw = true;
-                            }
-                            KeyCode::Enter if self.focus == 2 => {
-                                if self.view.request_detail {
-                                    self.view.request_detail = false;
-                                } else {
-                                    // Opening the detail with nothing
-                                    // selected lands on the newest row.
-                                    if self.view.request_selected.is_none() {
-                                        self.view.request_selected =
-                                            self.request_ids().into_iter().next();
-                                    }
-                                    if self.view.request_selected.is_some() {
-                                        self.view.request_detail = true;
-                                    }
+                        // Ctrl-C quits from anywhere — including with
+                        // the picker open, where every other key belongs
+                        // to it.
+                        if key.code == KeyCode::Char('c')
+                            && key.modifiers.contains(KeyModifiers::CONTROL)
+                        {
+                            return Ok(());
+                        }
+                        if self.picker.is_some() {
+                            // The picker owns every key while open: the
+                            // move keys preview the highlighted theme,
+                            // Enter confirms and persists, cancel
+                            // restores. Normal key handling is skipped —
+                            // `?` must not toggle help over the overlay
+                            // and `q` must not quit mid-preview.
+                            match self.picker_key(key) {
+                                PickerOutcome::Confirmed => {
+                                    self.config.theme = Some(self.theme.name.to_string());
+                                    config::save(&self.config);
+                                    needs_draw = true;
                                 }
-                                needs_draw = true;
+                                PickerOutcome::Changed => needs_draw = true,
+                                PickerOutcome::Idle => {}
                             }
-                            KeyCode::Char('0') => {
-                                self.focus = 0;
-                                self.view.request_selected = None;
-                                self.view.request_detail = false;
-                                self.view.events_scroll = 0;
-                                needs_draw = true;
+                        } else {
+                            match key.code {
+                                KeyCode::Char('q') => return Ok(()),
+                                KeyCode::Char('r') => {
+                                    // Refresh — and resume: r jumps a paused
+                                    // display back to live like space does.
+                                    self.resume();
+                                    last_tick = Instant::now();
+                                    self.tick();
+                                    self.ring_bell();
+                                    needs_draw = true;
+                                }
+                                KeyCode::Char('t') => {
+                                    // The picker replaces `t`'s old cycle:
+                                    // it closes the help overlay and opens
+                                    // on the current theme.
+                                    self.help = false;
+                                    let entries = theme::all().to_vec();
+                                    self.picker = Some(theme::Picker::new(entries, &self.theme));
+                                    needs_draw = true;
+                                }
+                                KeyCode::Char('o') => {
+                                    // Cycle the chart overlay: off → GPU →
+                                    // MEM → DECODE → RAM → off. The stored
+                                    // value is a series index; the cycle
+                                    // names the series, so a reorder of the
+                                    // tabs cannot strand it.
+                                    const CYCLE: [&str; 4] = ["GPU", "MEM", "DECODE", "RAM"];
+                                    let next = match self.view.overlay {
+                                        None => Some(0),
+                                        Some(i) if i + 1 < CYCLE.len() => Some(i + 1),
+                                        _ => None,
+                                    };
+                                    self.view.overlay = next.and_then(|i| {
+                                        ui::HISTORY_LABELS.iter().position(|l| *l == CYCLE[i])
+                                    });
+                                    needs_draw = true;
+                                }
+                                KeyCode::Tab => {
+                                    // Thirteen series, see ui_data's history vec.
+                                    self.history_tab = (self.history_tab + 1) % ui::HISTORY_SERIES;
+                                    needs_draw = true;
+                                }
+                                KeyCode::BackTab => {
+                                    self.history_tab = (self.history_tab + ui::HISTORY_SERIES - 1)
+                                        % ui::HISTORY_SERIES;
+                                    needs_draw = true;
+                                }
+                                KeyCode::Char('1') => {
+                                    self.focus = 1;
+                                    needs_draw = true;
+                                }
+                                KeyCode::Char('2') => {
+                                    self.focus = 2;
+                                    needs_draw = true;
+                                }
+                                KeyCode::Char('3') => {
+                                    self.focus = 3;
+                                    needs_draw = true;
+                                }
+                                KeyCode::Char('4') => {
+                                    self.focus = 4;
+                                    needs_draw = true;
+                                }
+                                KeyCode::Char('5') => {
+                                    self.focus = 5;
+                                    needs_draw = true;
+                                }
+                                KeyCode::Char('6') => {
+                                    self.focus = 6;
+                                    needs_draw = true;
+                                }
+                                KeyCode::Char('j') | KeyCode::Down => {
+                                    self.move_selection(1);
+                                    needs_draw = true;
+                                }
+                                KeyCode::Char('k') | KeyCode::Up => {
+                                    self.move_selection(-1);
+                                    needs_draw = true;
+                                }
+                                KeyCode::Enter if self.focus == 2 => {
+                                    if self.view.request_detail {
+                                        self.view.request_detail = false;
+                                    } else {
+                                        // Opening the detail with nothing
+                                        // selected lands on the newest row.
+                                        if self.view.request_selected.is_none() {
+                                            self.view.request_selected =
+                                                self.request_ids().into_iter().next();
+                                        }
+                                        if self.view.request_selected.is_some() {
+                                            self.view.request_detail = true;
+                                        }
+                                    }
+                                    needs_draw = true;
+                                }
+                                KeyCode::Char('0') => {
+                                    self.focus = 0;
+                                    self.view.request_selected = None;
+                                    self.view.request_detail = false;
+                                    self.view.events_scroll = 0;
+                                    needs_draw = true;
+                                }
+                                KeyCode::Char(' ') => {
+                                    self.toggle_pause();
+                                    needs_draw = true;
+                                }
+                                // Zoom steps the chart window. While paused
+                                // the display is the frozen capture, so the
+                                // keys wait: the window applies on resume.
+                                KeyCode::Char('+') | KeyCode::Char('=')
+                                    if self.frozen.is_none() =>
+                                {
+                                    self.view.window = self.view.window.zoom_in();
+                                    needs_draw = true;
+                                }
+                                KeyCode::Char('-') | KeyCode::Char('_')
+                                    if self.frozen.is_none() =>
+                                {
+                                    self.view.window = self.view.window.zoom_out();
+                                    needs_draw = true;
+                                }
+                                KeyCode::Char('?') => {
+                                    self.help = !self.help;
+                                    needs_draw = true;
+                                }
+                                KeyCode::Esc if self.help => {
+                                    self.help = false;
+                                    needs_draw = true;
+                                }
+                                KeyCode::Esc if self.view.request_detail => {
+                                    self.view.request_detail = false;
+                                    needs_draw = true;
+                                }
+                                _ => {}
                             }
-                            KeyCode::Char(' ') => {
-                                self.toggle_pause();
-                                needs_draw = true;
-                            }
-                            // Zoom steps the chart window. While paused
-                            // the display is the frozen capture, so the
-                            // keys wait: the window applies on resume.
-                            KeyCode::Char('+') | KeyCode::Char('=') if self.frozen.is_none() => {
-                                self.view.window = self.view.window.zoom_in();
-                                needs_draw = true;
-                            }
-                            KeyCode::Char('-') | KeyCode::Char('_') if self.frozen.is_none() => {
-                                self.view.window = self.view.window.zoom_out();
-                                needs_draw = true;
-                            }
-                            KeyCode::Char('?') => {
-                                self.help = !self.help;
-                                needs_draw = true;
-                            }
-                            KeyCode::Esc if self.help => {
-                                self.help = false;
-                                needs_draw = true;
-                            }
-                            KeyCode::Esc if self.view.request_detail => {
-                                self.view.request_detail = false;
-                                needs_draw = true;
-                            }
-                            _ => {}
                         }
                     }
                     Event::Resize(columns, _) => {
@@ -990,9 +1147,11 @@ impl App {
                     // selects that series. Every other mouse event —
                     // right/middle buttons, drags, scrolls, and clicks
                     // that miss the tabs — is ignored, so a click never
-                    // fires a key-action equivalent.
+                    // fires a key-action equivalent; with the picker
+                    // open, every mouse event is ignored outright.
                     Event::Mouse(mouse)
-                        if mouse.kind == MouseEventKind::Down(MouseButton::Left) =>
+                        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                            && self.picker.is_none() =>
                     {
                         if let Some(head) = history_head {
                             if let Some(idx) = ui::history_tab_hit(
@@ -1057,6 +1216,13 @@ fn main() {
         println!("splash-btop {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    if opts.list_themes {
+        print!("{}", theme::listing());
+        for w in theme::warnings() {
+            eprintln!("splash-btop: skipped theme {w}");
+        }
+        return;
+    }
 
     let mut app = App::new(opts);
     if let Err(e) = app.run() {
@@ -1087,7 +1253,23 @@ mod tests {
         assert_eq!(opts.port, Some(8090));
         assert_eq!(opts.interval, Some(0.5));
         assert!(opts.once && opts.json);
-        assert_eq!(opts.theme.as_deref(), Some("dracula"));
+        assert_eq!(
+            opts.theme.as_ref().map(|p| p.name.as_ref()),
+            Some("dracula")
+        );
+    }
+
+    /// `--theme list` lists instead of selecting; an unknown name fails
+    /// with the user-facing message that points at `--theme list`.
+    #[test]
+    fn test_parse_options_theme_list_and_unknown() {
+        let opts = parse_options(vec!["--theme".into(), "list".into()]).unwrap();
+        assert!(opts.list_themes);
+        assert!(opts.theme.is_none());
+        let err = parse_options(vec!["--theme".into(), "no-such-theme".into()])
+            .err()
+            .expect("an unknown theme must fail");
+        assert!(err.contains("--theme list"), "{err}");
     }
 
     /// Bad flags fail with a message, never a panic or a wrong run.
@@ -1201,5 +1383,82 @@ mod tests {
         let data = app.ui_data();
         assert_eq!(data.history[0].values.len(), 300);
         assert_eq!(data.history[0].values.first(), Some(&Some(0.0)));
+    }
+
+    /// The picker's entries without the machine's user themes: the
+    /// tests must not depend on what lives in ~/.config.
+    fn builtin_entries() -> Vec<theme::Entry> {
+        theme::THEMES
+            .iter()
+            .map(|p| theme::Entry {
+                palette: p.clone(),
+                source: theme::Source::Builtin,
+            })
+            .collect()
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// The picker previews live: moving the highlight restyles the app,
+    /// and Esc restores the theme from before it opened.
+    #[test]
+    fn test_picker_move_previews_esc_restores() {
+        let mut app = App::new(parse_options(vec![]).unwrap());
+        app.theme = theme::THEMES[0].clone();
+        let original = app.theme.name.to_string();
+        app.picker = Some(theme::Picker::new(builtin_entries(), &app.theme));
+        app.picker_key(key(KeyCode::Down));
+        assert_eq!(app.theme.name, theme::THEMES[1].name);
+        app.picker_key(key(KeyCode::Esc));
+        assert_eq!(app.theme.name, original);
+        assert!(app.picker.is_none());
+    }
+
+    /// Filtering narrows the list; Enter on a match confirms it — the
+    /// theme sticks and the picker closes.
+    #[test]
+    fn test_picker_filter_enter_confirms() {
+        let mut app = App::new(parse_options(vec![]).unwrap());
+        app.theme = theme::THEMES[0].clone();
+        app.picker = Some(theme::Picker::new(builtin_entries(), &app.theme));
+        for c in "/nord".chars() {
+            app.picker_key(key(KeyCode::Char(c)));
+        }
+        assert!(matches!(
+            app.picker_key(key(KeyCode::Enter)),
+            PickerOutcome::Confirmed
+        ));
+        assert_eq!(app.theme.name, "nord");
+        assert!(app.picker.is_none());
+    }
+
+    /// A filter that matches nothing previews nothing: Enter cancels,
+    /// restoring the original. Esc in filter mode clears the filter but
+    /// keeps the picker open.
+    #[test]
+    fn test_picker_empty_filter_cancels_esc_leaves_filter_mode() {
+        let mut app = App::new(parse_options(vec![]).unwrap());
+        app.theme = theme::THEMES[0].clone();
+        let original = app.theme.name.to_string();
+        app.picker = Some(theme::Picker::new(builtin_entries(), &app.theme));
+        for c in "/zzz".chars() {
+            app.picker_key(key(KeyCode::Char(c)));
+        }
+        let outcome = app.picker_key(key(KeyCode::Enter));
+        assert!(!matches!(outcome, PickerOutcome::Confirmed));
+        assert_eq!(app.theme.name, original);
+        assert!(app.picker.is_none());
+
+        // Esc in filter mode: the filter clears, the picker stays open.
+        app.picker = Some(theme::Picker::new(builtin_entries(), &app.theme));
+        app.picker_key(key(KeyCode::Char('/')));
+        app.picker_key(key(KeyCode::Char('z')));
+        app.picker_key(key(KeyCode::Esc));
+        let picker = app.picker.as_ref().expect("the picker stays open");
+        assert_eq!(picker.filter(), "");
+        assert!(!picker.is_filtering());
+        assert_eq!(app.theme.name, picker.highlighted().unwrap().name);
     }
 }

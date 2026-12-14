@@ -36,13 +36,17 @@ the selected one, here GPU:
 
 ![The history chart on the GPU series](screenshots/history-gpu.png)
 
-`t` cycles the themes — dracula:
+`t` opens the theme picker, which previews each theme live:
 
-![The dracula theme](screenshots/theme-dracula.png)
+![The theme picker over the dashboard, previewing gruvbox-dark](screenshots/theme-picker.png)
 
-and light:
+monokai:
 
-![The light theme](screenshots/theme-light.png)
+![The monokai theme](screenshots/theme-monokai.png)
+
+and catppuccin-latte, a light theme:
+
+![The catppuccin-latte theme](screenshots/theme-catppuccin-latte.png)
 
 ## Requirements
 
@@ -72,7 +76,7 @@ splash-btop --port 8090        # force a port (no fallback wandering)
 splash-btop --once             # one snapshot, then exit
 splash-btop --json             # one JSON snapshot (for scripts)
 splash-btop --interval 0.5     # refresh faster
-splash-btop --theme dracula    # default | dracula | light
+splash-btop --theme dracula    # name | path | list
 splash-btop --log ~/path/server.log
 splash-btop --no-color
 ```
@@ -83,7 +87,7 @@ splash-btop --no-color
 | --- | --- |
 | `q` | quit |
 | `r` | refresh now |
-| `t` | cycle theme (saved to the config) |
+| `t` | open the theme picker |
 | `Tab` / `Shift-Tab` | pick which history graph the bars show |
 | `o` | overlay a series on the history chart (GPU → MEM → DECODE → RAM) |
 | `1` – `6` | focus the server / requests / events / storage / host / latency pane |
@@ -185,7 +189,93 @@ answers as splash (the `instance` block check).
 { "port": 8000, "interval": 1.0, "theme": "default" }
 ```
 
-Flags always win. `t` in the TUI cycles the theme and saves it.
+Flags always win. `t` opens the theme picker; Enter applies a theme and saves it.
+
+### Themes
+
+Fourteen built-ins — `default`, `dracula`, `light`, `nord`,
+`gruvbox-dark`, `gruvbox-light`, `solarized-dark`, `solarized-light`,
+`tokyo-night`, `onedark`, `catppuccin-mocha`, `catppuccin-latte`,
+`monokai` and `tty` (the last follows your terminal's own 16 colors) —
+plus anything you add. `--theme list` shows every theme with its
+origin; `--theme NAME` picks one by name (case and `_`/`-`
+insensitive), `--theme FILE` takes a path to a theme file directly.
+
+`t` opens the picker: each row shows the theme's name, a swatch of its
+colors and where it came from (built-in, user or btop). The dashboard
+previews the highlighted theme live. `j`/`k` or `↑`/`↓` move (`PgUp`/`PgDn`
+jump five, `g`/`G` the ends), `/` filters by name, `Enter` applies and
+saves, `Esc` (or `t`/`q`) cancels and restores the previous theme.
+
+Each theme is a set of roles:
+
+| Role | Paints |
+| --- | --- |
+| `accent` | headlines, the selection, keys |
+| `ok` / `warn` / `crit` | status text |
+| `muted` | secondary text |
+| `label` | titles and values |
+| `border` | pane outlines |
+| `gauge_low` / `gauge_mid` / `gauge_high` | the gauge and chart's three-band gradient |
+| `graph` | chart overlay markers |
+| `bg` / `fg` | optional: the background under the whole screen and the default text color |
+
+**Backgrounds.** Themes that set `bg`/`fg` paint the whole screen, so a
+light theme reads the same on a dark terminal (and a dark one on a light
+terminal). The built-ins paint everything except `default` and `tty`, which
+use your terminal's own colors. Painting replaces the terminal's background,
+including any transparency or blur. A theme without `bg` — and `--no-color` —
+leaves the terminal's colors alone. Imported btop themes paint when they set
+`main_bg`.
+
+**Custom JSON themes** live in `~/.config/splash-btop/themes/*.json`.
+The six core roles are required; the rest derive from them when absent
+(`border` from `muted`, the gauge ends from `ok` and `crit`, the gauge
+mid from `warn`, `graph` from `accent`; `bg` and `fg` stay unset). A
+same-named file replaces a built-in, and unknown keys are rejected:
+
+```json
+{
+  "name": "my-theme",
+  "accent": "#7dcfff",
+  "ok": "#9ece6a",
+  "warn": "#e0af68",
+  "crit": "#f7768e",
+  "muted": "#8a93b8",
+  "label": "#7aa2f7",
+  "border": "#414868",
+  "gauge_low": "#9ece6a",
+  "gauge_mid": "#e0af68",
+  "gauge_high": "#f7768e",
+  "graph": "#bb9af7",
+  "bg": "#1a1b26",
+  "fg": "#c0caf5"
+}
+```
+
+Colors are `#rrggbb`, `#rgb`, `#rr` (a gray), `r g b` decimals (0–255
+each), ANSI names like `lightred`, or a 0–255 index.
+
+**btop themes** import automatically: `.theme` files in
+`~/.config/btop/themes` and btop's system directories
+(`/opt/homebrew/share/btop/themes`, `/usr/local/share/btop/themes`,
+`/usr/share/btop/themes`) show up under their file name, adding only
+names not already taken; a path also works with `--theme`. Each role
+takes the first btop key that is set:
+
+| Role | btop keys |
+| --- | --- |
+| gauge low / mid / high | `cpu_start` / `cpu_mid` / `cpu_end` (fallback `used_*`; mid defaults to the midpoint of low and high) |
+| ok / warn / crit | gauge low / mid / high |
+| accent | `cpu_box`, `hi_fg`, `proc_misc`, `title` |
+| label | `title`, `main_fg` |
+| muted | halfway between `inactive_fg` and `main_fg` |
+| border | `div_line`, else muted |
+| graph | `proc_misc`, `download_mid`, else accent |
+| bg / fg | `main_bg` / `main_fg` (an empty `main_bg` keeps the terminal's) |
+
+Theme files that fail to load are skipped and reported by
+`--theme list`.
 
 ### Alerts
 

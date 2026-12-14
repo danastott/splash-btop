@@ -1,5 +1,5 @@
 //! ~/.config/splash-btop/config.json — the little that persists between
-//! runs: the theme choice (`t` cycles it at runtime) and optional defaults.
+//! runs: the theme choice (`t` opens the picker) and optional defaults.
 //! Flags always win over it.
 
 use std::path::PathBuf;
