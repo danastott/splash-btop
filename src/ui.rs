@@ -361,7 +361,8 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) -> Option<Rect> {
         .unwrap_or(0);
     // The SERVER section: the server's own counters the TUI did not show
     // before (ANE, SSD reads, loop health, weights) plus TODAY, plus
-    // splash 1.8.1's engine-state rows while the server reports them.
+    // splash's engine-state rows while the server reports them — 1.8.1's
+    // GPU share and strict thinking, 1.8.2's transport state.
     let server_x_h = data
         .snap
         .status
@@ -369,6 +370,7 @@ fn render_main(frame: &mut Frame, data: &UiData, area: Rect) -> Option<Rect> {
         .map(|doc| {
             6 + usize::from(gpu_share_value(doc).is_some())
                 + usize::from(strict_thinking_value(doc).is_some())
+                + usize::from(engine_value(doc).is_some())
         })
         .unwrap_or(0);
 
@@ -742,8 +744,8 @@ fn render_metrics_grid(frame: &mut Frame, data: &UiData, area: Rect) {
     // The first column is the resources stack: METAL MEMORY over the
     // compact SERVER summary, directly beneath the resource gauges. The
     // full SERVER section needs the wide layout. The summary grows a
-    // third line — the memory stack one row less — only when splash
-    // 1.8.1's engine state has something to show.
+    // third line — the memory stack one row less — only when splash's
+    // engine state has something to show.
     let server_h = 2 + usize::from(
         data.snap
             .status
@@ -782,7 +784,7 @@ fn render_metrics_grid(frame: &mut Frame, data: &UiData, area: Rect) {
 
 /// A two-line SERVER summary for the narrower dashboard, where the full
 /// section does not fit beside a full-width requests panel — three lines
-/// when splash 1.8.1's engine state has something to say, the extra line
+/// when splash's engine state has something to say, the extra line
 /// clipping away where the area holds only two.
 fn render_server_compact(frame: &mut Frame, data: &UiData, area: Rect) {
     let p = data.theme;
@@ -1770,12 +1772,39 @@ fn strict_thinking_value(doc: &StatusDoc) -> Option<String> {
     Some(value)
 }
 
-/// The compact SERVER summary's engine-state line: the GPU share and the
-/// strict mode, each only away from its default, in one row the narrow
-/// column can carry. The requests counter stays in the wide panel, for
-/// want of column width.
+/// The SERVER panel's engine-process value (splash 1.8.2's `transport`
+/// block), shown only while it has something to say: a recovery under way
+/// or a stopped engine, a stale engine snapshot, and the restarts since
+/// the server started.
+fn engine_value(doc: &StatusDoc) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if doc.transport_stopped().unwrap_or(false) {
+        parts.push("stopped".to_string());
+    } else if doc.transport_recovering().unwrap_or(false) {
+        parts.push("recovering".to_string());
+    }
+    if doc.transport_status_stale().unwrap_or(false) {
+        parts.push("stale".to_string());
+    }
+    if let Some(n) = doc.transport_restarts().filter(|n| *n > 0) {
+        parts.push(format!("{} restart{}", n, if n == 1 { "" } else { "s" }));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+/// The compact SERVER summary's engine-state line: the engine process
+/// state, the GPU share and the strict mode, each only away from its
+/// default, in one row the narrow column can carry. The requests counter
+/// stays in the wide panel, for want of column width.
 fn server_state_line(doc: &StatusDoc) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
+    if let Some(value) = engine_value(doc) {
+        parts.push(format!("engine {value}"));
+    }
     if let Some(value) = gpu_share_value(doc) {
         parts.push(format!("gpu {value}"));
     }
@@ -1838,10 +1867,10 @@ fn render_server_extra(frame: &mut Frame, data: &UiData, area: Rect) {
     );
     let mut lines = vec![title];
     // Health first — the loop's age and tick are the server's vital
-    // signs; weights state and today's counts follow; splash 1.8.1's
-    // engine state (GPU share, strict thinking) rides while it differs
-    // from the default; the diagnostics (ANE placement, SSD weight
-    // reads) trail.
+    // signs; weights state and today's counts follow; the engine row
+    // (splash 1.8.2's transport state) and 1.8.1's GPU share and strict
+    // thinking ride while they differ from the default; the diagnostics
+    // (ANE placement, SSD weight reads) trail.
     lines.push(Line::from(kv_spans(
         data,
         "health",
@@ -1860,6 +1889,14 @@ fn render_server_extra(frame: &mut Frame, data: &UiData, area: Rect) {
         &today,
         data.style(p.label, false),
     )));
+    if let Some(value) = engine_value(doc) {
+        lines.push(Line::from(kv_spans(
+            data,
+            "engine",
+            &value,
+            data.style(p.label, false),
+        )));
+    }
     if let Some(value) = gpu_share_value(doc) {
         lines.push(Line::from(kv_spans(
             data,
@@ -4469,6 +4506,101 @@ mod tests {
         assert!(content.contains("gpu share   50%"));
         assert!(!content.contains("paused"));
         assert!(content.contains("strict      on"));
+    }
+
+    /// splash 1.8.2's transport state rides the SERVER panel as its own
+    /// engine row: a recovery under way and restarts since the server
+    /// started.
+    #[test]
+    fn test_server_panel_shows_transport_state() {
+        let doc = StatusDoc::parse(
+            br#"{"transport":{"recovering":true,"status_stale":false,"restarts":3}}"#,
+        )
+        .unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            ..Default::default()
+        };
+        let data = no_tab_data(&snap, false, 0);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 10)).unwrap();
+        term.draw(|frame| render_server_extra(frame, &data, frame.area()))
+            .unwrap();
+        let content = buffer_text(term.backend().buffer(), 120, 10);
+        assert!(
+            content.contains("engine      recovering · 3 restarts"),
+            "the transport state and its restart count: {content:?}"
+        );
+        assert!(!content.contains("stopped"), "not stopped: {content:?}");
+    }
+
+    /// A stopped engine outranks a recovery flag, stale rides along, and
+    /// one restart is singular.
+    #[test]
+    fn test_server_panel_transport_precedence() {
+        let doc = StatusDoc::parse(
+            br#"{"transport":{"stopped":true,"recovering":true,
+                 "status_stale":true,"restarts":1}}"#,
+        )
+        .unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            ..Default::default()
+        };
+        let data = no_tab_data(&snap, false, 0);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 10)).unwrap();
+        term.draw(|frame| render_server_extra(frame, &data, frame.area()))
+            .unwrap();
+        let content = buffer_text(term.backend().buffer(), 120, 10);
+        assert!(
+            content.contains("stopped · stale · 1 restart"),
+            "stopped wins, stale appends, one restart is singular: {content:?}"
+        );
+        assert!(!content.contains("recovering"), "outranked: {content:?}");
+    }
+
+    /// A healthy transport — ready, not recovering, not stopped, fresh,
+    /// no restarts — is not news: no engine row appears.
+    #[test]
+    fn test_server_panel_hides_healthy_transport() {
+        let doc = StatusDoc::parse(
+            br#"{"transport":{"ready":true,"recovering":false,"stopped":false,
+                 "status_stale":false,"restarts":0}}"#,
+        )
+        .unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            ..Default::default()
+        };
+        let data = no_tab_data(&snap, false, 0);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 10)).unwrap();
+        term.draw(|frame| render_server_extra(frame, &data, frame.area()))
+            .unwrap();
+        let content = buffer_text(term.backend().buffer(), 120, 10);
+        assert!(!content.contains("engine"), "the default transport is noise: {content:?}");
+    }
+
+    /// The narrow dashboard's SERVER summary carries the transport state
+    /// ahead of the 1.8.1 engine state.
+    #[test]
+    fn test_compact_server_carries_transport_state() {
+        let doc = StatusDoc::parse(
+            br#"{"loop":{"max_tick_ms":1200},
+                 "transport":{"recovering":true,"restarts":2}}"#,
+        )
+        .unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            ..Default::default()
+        };
+        let data = no_tab_data(&snap, false, 0);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 3)).unwrap();
+        term.draw(|frame| render_server_compact(frame, &data, frame.area()))
+            .unwrap();
+        let content = buffer_text(term.backend().buffer(), 60, 3);
+        assert!(
+            content.contains("engine recovering · 2 restarts"),
+            "the transport state leads the summary line: {content:?}"
+        );
     }
 
     /// The narrow dashboard's SERVER summary carries the 1.8.1 engine

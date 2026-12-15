@@ -346,7 +346,12 @@ impl StatusDoc {
         weights_restoring => ["weights", "restoring"],
         transport_ready => ["transport", "ready"],
         transport_stopped => ["transport", "stopped"],
+        transport_recovering => ["transport", "recovering"],
+        transport_status_stale => ["transport", "status_stale"],
         vision => ["vision"],
+    }
+    int_accessors! {
+        transport_restarts => ["transport", "restarts"],
     }
     num_accessors! {
         idle_release_seconds => ["weights", "idle_release_seconds"],
@@ -631,6 +636,21 @@ mod tests {
         assert_eq!(doc.strict_thinking_mode(), None);
         assert_eq!(doc.strict_thinking_requests(), None);
         assert_eq!(doc.strict_thinking_open_at_length(), None);
+    }
+
+    #[test]
+    fn test_transport_182() {
+        let doc = StatusDoc::parse(
+            br#"{"transport": {"recovering": true, "status_stale": false, "restarts": 3}}"#,
+        )
+        .unwrap();
+        assert_eq!(doc.transport_recovering(), Some(true));
+        assert_eq!(doc.transport_status_stale(), Some(false));
+        assert_eq!(doc.transport_restarts(), Some(3));
+        // A pre-1.8.2 document carries neither new field.
+        let doc = StatusDoc::parse(br#"{"transport": {"ready": true}}"#).unwrap();
+        assert_eq!(doc.transport_recovering(), None);
+        assert_eq!(doc.transport_restarts(), None);
     }
 
     #[test]
