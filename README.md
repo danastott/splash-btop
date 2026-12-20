@@ -104,13 +104,18 @@ splash-btop --no-color
   modalities, ready/thermal/pressure state.
 - **Throughput** — prefill and decode tok/s, current
   batch speed, TTFT, ITL and decode-gap percentiles (splash 1.8.1+
-  counts the engine's GPU-share pauses among the gaps), total output
-  tokens, DFlash2 draft acceptance. A trend arrow rides the TTFT and
+  counts the engine's GPU-share pauses among the gaps; splash 1.9.0 adds
+  the `--decode-gap` bound beside them when the row has room), total
+  output tokens, DFlash2 draft acceptance. A trend arrow rides the TTFT and
   ITL p50s when the recent window turns against them: ↑ for a rise,
   ↓ for a fall — higher TTFT and ITL are worse.
 - **Scheduler** — active state (idle/prefilling/decoding),
   queued/prefilling/decoding, admission waits, HTTP and
-  connection load, the concurrent-request limit.
+  connection load, the concurrent-request limit. With splash 1.9.0's up
+  to 64 lanes, the limit reads `concurrent 12 of 64` when memory runs
+  fewer lanes than configured, and a `fits` row lists how many requests
+  memory runs at once at 4K, 16K and 32K contexts (`64×4K 30×16K 12×32K`),
+  shown only while it is fewer than the lanes.
 - **Metal memory** — the governor's charged bytes against its limit with
   a gauge, allocated/peak, KV pages, recurrent-state entries.
 - **Cache & disk** — prefix-cache hit rates, SSD cache use, write gating.

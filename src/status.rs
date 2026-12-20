@@ -263,6 +263,38 @@ impl StatusDoc {
         strict_thinking_mode => ["strict_thinking", "mode"],
     }
 
+    // MARK: - Concurrency and scheduling (splash 1.9.0)
+
+    // `--max-concurrent-requests` now runs up to 64 lanes: the configured
+    // limit is `maximum_batch_width`, and `typical_requests` says how many
+    // of them this Mac's memory runs at once when each holds 4K, 16K and
+    // 32K tokens of context (those up to the context served). The
+    // scheduler's `--decode-gap` bound rides along as
+    // `decode_gap_target_ms`. A pre-1.9.0 document carries none of these.
+
+    int_accessors! {
+        maximum_batch_width => ["memory_plan", "budget", "maximum_batch_width"],
+    }
+    num_accessors! {
+        decode_gap_target_ms => ["scheduler", "decode_gap_target_ms"],
+    }
+
+    /// `(context tokens, requests)` pairs of `memory_plan.budget.
+    /// typical_requests`, in the server's order. An entry missing either
+    /// field is dropped rather than failing the list.
+    pub fn typical_requests(&self) -> Vec<(i64, i64)> {
+        let Some(list) = self.list(&["memory_plan", "budget", "typical_requests"]) else {
+            return Vec::new();
+        };
+        list.iter()
+            .filter_map(|e| {
+                let context = as_i64_lenient(e.get("context_tokens")?)?;
+                let requests = as_i64_lenient(e.get("requests")?)?;
+                (context > 0 && requests >= 0).then_some((context, requests))
+            })
+            .collect()
+    }
+
     // MARK: - Memory
 
     num_accessors! {
@@ -651,6 +683,32 @@ mod tests {
         let doc = StatusDoc::parse(br#"{"transport": {"ready": true}}"#).unwrap();
         assert_eq!(doc.transport_recovering(), None);
         assert_eq!(doc.transport_restarts(), None);
+    }
+
+    #[test]
+    fn test_concurrency_190() {
+        let doc = StatusDoc::parse(
+            br#"{"memory_plan":{"budget":{"maximum_batch_width":16,
+                   "typical_requests":[{"context_tokens":4096,"requests":16},
+                                       {"context_tokens":16384,"requests":9},
+                                       {"requests":3},
+                                       {"context_tokens":32768,"requests":4}]}},
+                 "scheduler":{"decode_gap_target_ms":500}}"#,
+        )
+        .unwrap();
+        assert_eq!(doc.maximum_batch_width(), Some(16));
+        assert_eq!(doc.decode_gap_target_ms(), Some(500.0));
+        // The entry without a context is dropped; the rest keep order.
+        assert_eq!(
+            doc.typical_requests(),
+            vec![(4096, 16), (16384, 9), (32768, 4)]
+        );
+        // A pre-1.9.0 document carries none of it.
+        let doc = StatusDoc::parse(br#"{"memory_plan":{"budget":{"concurrent_requests":4}}}"#)
+            .unwrap();
+        assert_eq!(doc.maximum_batch_width(), None);
+        assert_eq!(doc.decode_gap_target_ms(), None);
+        assert!(doc.typical_requests().is_empty());
     }
 
     #[test]

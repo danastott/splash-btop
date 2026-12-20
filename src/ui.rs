@@ -1391,14 +1391,23 @@ fn throughput_lines<'a>(data: &UiData, doc: &StatusDoc, room: usize) -> Vec<Vec<
         "ITL",
         room,
     ));
+    let mut gap = format!(
+        "p50 {}  p95 {}",
+        formatters::ms(doc.decode_gap_p50_ms()),
+        formatters::ms(doc.decode_gap_p95_ms())
+    );
+    // splash 1.9.0: the bound the scheduler sizes prompt steps by
+    // (`--decode-gap`), where the row has room for it.
+    if let Some(target) = doc.decode_gap_target_ms() {
+        let with_target = format!("{gap}  bound {}", formatters::ms(Some(target)));
+        if 12 + with_target.chars().count() <= room {
+            gap = with_target;
+        }
+    }
     out.push(kv_spans(
         data,
         "gap",
-        &format!(
-            "p50 {}  p95 {}",
-            formatters::ms(doc.decode_gap_p50_ms()),
-            formatters::ms(doc.decode_gap_p95_ms())
-        ),
+        &gap,
         data.style(p.label, false),
     ));
     if let Some(acc) = doc.draft_acceptance() {
@@ -1521,7 +1530,18 @@ fn scheduler_lines<'a>(
             data.style(p.label, false),
         ));
     }
+    // splash 1.9.0 runs up to 64 lanes (`--max-concurrent-requests`), and
+    // its memory may hold fewer of them than that: the limit row then
+    // reads "memory runs of lanes", and the `fits` row below says how many
+    // at typical contexts. Older servers report no lane count and the
+    // row stays as it was.
+    let lanes = doc.maximum_batch_width().filter(|n| *n > 0);
+    let typical = doc.typical_requests();
     if let Some(limit) = doc.concurrent_request_limit() {
+        let value = match lanes {
+            Some(lanes) if lanes != limit => format!("concurrent {limit} of {lanes}"),
+            _ => format!("concurrent {limit}"),
+        };
         if out.len() + 1 > max_rows {
             // Over budget — a backlog adds the admission row (10 total).
             // Fold the static limit into the conn row instead of letting
@@ -1529,7 +1549,7 @@ fn scheduler_lines<'a>(
             // The fold is ellipsized to the column — a hard clip would
             // cut it mid-token exactly when a backlog fills the panel.
             if let Some(idx) = conn_idx {
-                let fold = format!(" · limit concurrent {limit}");
+                let fold = format!(" · limit {value}");
                 // The conn row's spans already carry the 12-column key.
                 let used = out[idx].iter().map(|s| s.width()).sum::<usize>();
                 let avail = width.saturating_sub(used);
@@ -1544,8 +1564,19 @@ fn scheduler_lines<'a>(
             out.push(kv_spans(
                 data,
                 "limit",
-                &format!("concurrent {limit}"),
+                &value,
                 data.style(p.label, false),
+            ));
+        }
+    }
+    if let Some(value) = fits_value(lanes, &typical) {
+        if out.len() < max_rows {
+            let avail = width.saturating_sub(12);
+            out.push(kv_spans(
+                data,
+                "fits",
+                &ellipsize(&value, avail.max(1)),
+                data.style(p.warn, false),
             ));
         }
     }
@@ -1553,6 +1584,25 @@ fn scheduler_lines<'a>(
         out.truncate(max_rows);
     }
     out
+}
+
+/// The scheduler panel's `fits` value (splash 1.9.0): how many requests
+/// this Mac's memory runs at once at each typical context, like
+/// `12×4K 6×16K 3×32K`. Only while memory runs fewer than the server's
+/// lanes at some context — when every lane fits everywhere there is
+/// nothing to say.
+fn fits_value(lanes: Option<i64>, typical: &[(i64, i64)]) -> Option<String> {
+    let lanes = lanes?;
+    if !typical.iter().any(|(_, requests)| *requests < lanes) {
+        return None;
+    }
+    Some(
+        typical
+            .iter()
+            .map(|(context, requests)| format!("{requests}×{}", formatters::context_k(*context)))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 fn memory_lines<'a>(
@@ -5120,6 +5170,72 @@ mod tests {
             content.contains("limit concurrent 64"),
             "the limit survives, folded or not: {content:?}"
         );
+    }
+
+    /// splash 1.9.0: the throughput panel's gap row carries the decode-gap
+    /// bound where it has room, and stays as it was without one.
+    #[test]
+    fn test_gap_row_shows_decode_gap_bound() {
+        let render = |json: &[u8], room: usize| -> String {
+            let doc = StatusDoc::parse(json).unwrap();
+            let snap = Snapshot::default();
+            let data = no_tab_data(&snap, false, 0);
+            let rows = throughput_lines(&data, &doc, room);
+            let lines: Vec<Line> = rows.into_iter().map(Line::from).collect();
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+            term.draw(|frame| frame.render_widget(Paragraph::new(lines), frame.area()))
+                .unwrap();
+            buffer_text(term.backend().buffer(), 80, 12)
+        };
+        let json = br#"{"metrics":{"decode_gap_ms":{"p50":12,"p95":40}},
+                        "scheduler":{"decode_gap_target_ms":500}}"#;
+        assert!(render(json, 60).contains("bound 500 ms"));
+        assert!(!render(json, 20).contains("bound"));
+        let old = br#"{"metrics":{"decode_gap_ms":{"p50":12,"p95":40}}}"#;
+        assert!(!render(old, 60).contains("bound"));
+    }
+
+    /// splash 1.9.0: the limit row names the lanes memory runs of the
+    /// configured ones, and the fits row lists how many run at typical
+    /// contexts — only while memory holds fewer than the lanes.
+    #[test]
+    fn test_scheduler_shows_lanes_and_fits() {
+        let render = |json: &[u8]| -> String {
+            let doc = StatusDoc::parse(json).unwrap();
+            let snap = Snapshot::default();
+            let data = no_tab_data(&snap, false, 0);
+            let rows = scheduler_lines(&data, &doc, 12, 60);
+            let lines: Vec<Line> = rows.into_iter().map(Line::from).collect();
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 12)).unwrap();
+            term.draw(|frame| frame.render_widget(Paragraph::new(lines), frame.area()))
+                .unwrap();
+            buffer_text(term.backend().buffer(), 60, 12)
+        };
+        let short = render(
+            br#"{"memory_plan":{"budget":{"concurrent_requests":12,"maximum_batch_width":64,
+                   "typical_requests":[{"context_tokens":4096,"requests":64},
+                                       {"context_tokens":16384,"requests":30},
+                                       {"context_tokens":32768,"requests":12}]}}}"#,
+        );
+        assert!(short.contains("concurrent 12 of 64"), "{short:?}");
+        assert!(short.contains("fits"), "{short:?}");
+        assert!(short.contains("64×4K 30×16K 12×32K"), "{short:?}");
+        // Memory holds every lane at every context: no fits row, and the
+        // limit row stays plain.
+        let all = render(
+            br#"{"memory_plan":{"budget":{"concurrent_requests":8,"maximum_batch_width":8,
+                   "typical_requests":[{"context_tokens":4096,"requests":8},
+                                       {"context_tokens":16384,"requests":8}]}}}"#,
+        );
+        assert!(all.contains("concurrent 8"), "{all:?}");
+        assert!(!all.contains("of 8"), "{all:?}");
+        assert!(!all.contains("fits"), "{all:?}");
+        // A pre-1.9.0 server reports neither.
+        let old = render(br#"{"memory_plan":{"budget":{"concurrent_requests":4}}}"#);
+        assert!(old.contains("concurrent 4"), "{old:?}");
+        assert!(!old.contains("fits"), "{old:?}");
     }
 
     /// At dashboard widths the full tail (ctx, modalities, ready,

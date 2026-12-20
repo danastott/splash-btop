@@ -65,6 +65,18 @@ pub fn tokens(v: Option<f64>) -> String {
     }
 }
 
+/// A context length in the binary units splash names it in: 4096 reads
+/// "4K", 32768 "32K", 1048576 "1M"; other counts fall back to `tokens`.
+pub fn context_k(n: i64) -> String {
+    if n >= 1_048_576 && n % 1_048_576 == 0 {
+        format!("{}M", n / 1_048_576)
+    } else if n >= 1024 && n % 1024 == 0 {
+        format!("{}K", n / 1024)
+    } else {
+        tokens(Some(n as f64))
+    }
+}
+
 /// Milliseconds, human: "85.0 ms", "947 ms", "1.5 s", "2.0 m".
 pub fn ms(v: Option<f64>) -> String {
     let Some(v) = v else { return "—".to_string() };
@@ -191,6 +203,16 @@ mod tests {
         assert_eq!(percent(None), "—");
         assert_eq!(pct(Some(61.53), 1), "61.5%");
         assert_eq!(pct(Some(61.53), 0), "62%");
+    }
+
+    #[test]
+    fn test_context_k() {
+        assert_eq!(context_k(4096), "4K");
+        assert_eq!(context_k(32768), "32K");
+        assert_eq!(context_k(1_048_576), "1M");
+        assert_eq!(context_k(5000), "5K");
+        assert_eq!(context_k(4608), "4.6K");
+        assert_eq!(context_k(512), "512");
     }
 
     #[test]
