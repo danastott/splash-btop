@@ -1404,12 +1404,7 @@ fn throughput_lines<'a>(data: &UiData, doc: &StatusDoc, room: usize) -> Vec<Vec<
             gap = with_target;
         }
     }
-    out.push(kv_spans(
-        data,
-        "gap",
-        &gap,
-        data.style(p.label, false),
-    ));
+    out.push(kv_spans(data, "gap", &gap, data.style(p.label, false)));
     if let Some(acc) = doc.draft_acceptance() {
         out.push(kv_spans(
             data,
@@ -1561,12 +1556,7 @@ fn scheduler_lines<'a>(
                 }
             }
         } else {
-            out.push(kv_spans(
-                data,
-                "limit",
-                &value,
-                data.style(p.label, false),
-            ));
+            out.push(kv_spans(data, "limit", &value, data.style(p.label, false)));
         }
     }
     if let Some(value) = fits_value(lanes, &typical) {
@@ -4627,7 +4617,10 @@ mod tests {
         term.draw(|frame| render_server_extra(frame, &data, frame.area()))
             .unwrap();
         let content = buffer_text(term.backend().buffer(), 120, 10);
-        assert!(!content.contains("engine"), "the default transport is noise: {content:?}");
+        assert!(
+            !content.contains("engine"),
+            "the default transport is noise: {content:?}"
+        );
     }
 
     /// The narrow dashboard's SERVER summary carries the transport state
