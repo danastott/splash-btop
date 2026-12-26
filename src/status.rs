@@ -709,8 +709,8 @@ mod tests {
             vec![(4096, 16), (16384, 9), (32768, 4)]
         );
         // A pre-1.9.0 document carries none of it.
-        let doc = StatusDoc::parse(br#"{"memory_plan":{"budget":{"concurrent_requests":4}}}"#)
-            .unwrap();
+        let doc =
+            StatusDoc::parse(br#"{"memory_plan":{"budget":{"concurrent_requests":4}}}"#).unwrap();
         assert_eq!(doc.maximum_batch_width(), None);
         assert_eq!(doc.decode_gap_target_ms(), None);
         assert!(doc.typical_requests().is_empty());
