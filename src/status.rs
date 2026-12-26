@@ -1,6 +1,9 @@
-//! A lenient view of `GET /status` (schema 8): every field optional and
+//! A lenient view of `GET /status` (schema 9): every field optional and
 //! every lookup a dictionary dig, so a field splash adds, drops, or retypes
 //! can never blank the whole document the way one bad `Decodable` would.
+//! Schemas 8 and older read too: every field is optional, so a document
+//! missing a field added later — or carrying a batch schema 9 dropped —
+//! still decodes per-field instead of failing whole-document.
 //! splashmenubar's StatusClient decodes a fixed subset; this reads the same
 //! schema but fails per-field instead of per-document.
 
@@ -151,7 +154,9 @@ impl StatusDoc {
         prefill_tps => ["metrics", "prefill_tokens_per_second"],
         decode_tps => ["metrics", "decode_tokens_per_second"],
         prefill_input_tokens => ["metrics", "prefill_input_tokens"],
+        prefill_wall_ms => ["metrics", "prefill_wall_ms"],
         decode_output_tokens => ["metrics", "decode_output_tokens"],
+        decode_wall_ms => ["metrics", "decode_wall_ms"],
         ttft_p50_ms => ["metrics", "ttft_ms", "p50"],
         ttft_p95_ms => ["metrics", "ttft_ms", "p95"],
         itl_p50_ms => ["metrics", "itl_ms", "p50"],
@@ -732,5 +737,31 @@ mod tests {
     #[test]
     fn test_invalid_json_throws() {
         assert!(StatusDoc::parse(b"not json").is_err());
+    }
+
+    /// Schema 9 (splash 1.9.2) dropped the current batch objects but
+    /// kept the cumulative counters beside them, including their GPU
+    /// wall-time totals: the counters read back and the batch speeds
+    /// read None.
+    #[test]
+    fn test_schema_9_counters_without_batches() {
+        let doc = StatusDoc::parse(
+            br#"{
+                "schema_version": 9,
+                "metrics": {
+                    "decode_output_tokens": 1854, "decode_wall_ms": 27500.5,
+                    "prefill_input_tokens": 9216, "prefill_wall_ms": 30.25
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(doc.schema_version(), Some(9));
+        assert_eq!(doc.decode_output_tokens(), Some(1854.0));
+        assert_eq!(doc.decode_wall_ms(), Some(27500.5));
+        assert_eq!(doc.prefill_input_tokens(), Some(9216.0));
+        assert_eq!(doc.prefill_wall_ms(), Some(30.25));
+        assert_eq!(doc.current_decode_tps(), None);
+        assert_eq!(doc.current_prefill_tps(), None);
+        assert_eq!(doc.current_decode_width(), None);
     }
 }

@@ -200,6 +200,12 @@ impl Snapshot {
         if let Some(v) = self.rates.prompt_tps {
             rates.insert("prompt_tps".into(), json!(v));
         }
+        if let Some(v) = self.rates.decode_batch_tps {
+            rates.insert("decode_batch_tps".into(), json!(v));
+        }
+        if let Some(v) = self.rates.prefill_batch_tps {
+            rates.insert("prefill_batch_tps".into(), json!(v));
+        }
         if let Some(v) = self.rates.ssd_write_mbs {
             rates.insert("ssd_write_mbs".into(), json!(v));
         }
@@ -345,6 +351,7 @@ mod tests {
             rates: Rates {
                 requests_per_second: Some(2.5),
                 ssd_write_mbs: Some(1.25),
+                decode_batch_tps: Some(240.0),
                 ..Default::default()
             },
             ..Default::default()
@@ -352,7 +359,12 @@ mod tests {
         let v = snap.to_json("0.1.5");
         assert_eq!(v["rates"]["requests_per_second"], 2.5);
         assert_eq!(v["rates"]["ssd_write_mbs"], 1.25);
+        assert_eq!(v["rates"]["decode_batch_tps"], 240.0);
         assert!(v["rates"].get("error_rate").is_none(), "absent, not null");
+        assert!(
+            v["rates"].get("prefill_batch_tps").is_none(),
+            "absent, not null"
+        );
     }
 
     /// --json always carries the alerts array — empty when nothing is

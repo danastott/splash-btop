@@ -1363,7 +1363,7 @@ fn throughput_lines<'a>(data: &UiData, doc: &StatusDoc, room: usize) -> Vec<Vec<
         data.style(p.accent, true),
     ));
 
-    if let Some(now) = doc.current_decode_tps() {
+    if let Some(now) = crate::rates::live_decode_tps(doc, &data.snap.rates) {
         let batch = doc
             .current_decode_width()
             .map(|w| format!(" (b{w})"))
@@ -2226,9 +2226,10 @@ fn render_requests(frame: &mut Frame, data: &UiData, area: Rect) {
     }
 
     // Splash Menu Bar's ETA: remaining prompt tokens over the live
-    // prefill batch rate, falling back to the server's prefill rate.
+    // prefill rate — the batch's, or, on splash 1.9.2, the
+    // counter-derived one — falling back to the server's prefill rate.
     let prefill_rate = data.snap.status.as_ref().and_then(|d| {
-        d.current_prefill_tps()
+        crate::rates::live_prefill_tps(d, &data.snap.rates)
             .or(d.prefill_tps())
             .filter(|v| *v > 0.0)
     });
@@ -5194,6 +5195,81 @@ mod tests {
         assert!(!render(json, 20).contains("bound"));
         let old = br#"{"metrics":{"decode_gap_ms":{"p50":12,"p95":40}}}"#;
         assert!(!render(old, 60).contains("bound"));
+    }
+
+    /// splash 1.9.2 dropped the decode batch: the `now` row then reads
+    /// the counter-derived rate from the snapshot, and a legacy batch
+    /// still wins over it (with its width suffix).
+    #[test]
+    fn test_throughput_now_row_uses_counter_rate() {
+        let render = |json: &[u8], snap: &Snapshot| -> String {
+            let doc = StatusDoc::parse(json).unwrap();
+            let data = no_tab_data(snap, false, 0);
+            let rows = throughput_lines(&data, &doc, 60);
+            let lines: Vec<Line> = rows.into_iter().map(Line::from).collect();
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+            term.draw(|frame| frame.render_widget(Paragraph::new(lines), frame.area()))
+                .unwrap();
+            buffer_text(term.backend().buffer(), 80, 12)
+        };
+        let rates_snap = Snapshot {
+            rates: crate::rates::Rates {
+                decode_batch_tps: Some(240.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // No batch (1.9.2): the counter-derived rate, no width suffix.
+        let counter = render(
+            br#"{"metrics":{"decode_tokens_per_second":295}}"#,
+            &rates_snap,
+        );
+        assert!(counter.contains("now"), "{counter:?}");
+        assert!(counter.contains("240 tok/s"), "{counter:?}");
+        assert!(!counter.contains("(b"), "{counter:?}");
+        // A legacy batch wins over the derived rate and keeps its width.
+        let legacy = render(
+            br#"{"metrics":{"current_decode_batch":{"width":2,"tokens_per_second":66.4}}}"#,
+            &rates_snap,
+        );
+        assert!(legacy.contains("66 tok/s (b2)"), "{legacy:?}");
+        assert!(!legacy.contains("240"), "{legacy:?}");
+        // Neither a batch nor a derived rate: no `now` row at all.
+        let neither = render(
+            br#"{"metrics":{"decode_tokens_per_second":295}}"#,
+            &Snapshot::default(),
+        );
+        assert!(!neither.contains("now "), "{neither:?}");
+    }
+
+    /// splash 1.9.2 dropped the prefill batch: a prefilling request's
+    /// ETA then divides by the counter-derived rate from the snapshot.
+    #[test]
+    fn test_request_eta_uses_counter_prefill_rate() {
+        let doc = StatusDoc::parse(
+            br#"{"metrics":{},
+                 "active_requests":[{"id":7,"phase":"prefill","priority":"normal",
+                    "prompt_tokens":12000,"prompt_processed":0,"generated_tokens":0,
+                    "max_new_tokens":128,"kv_mode":"full","age_ms":100}]}"#,
+        )
+        .unwrap();
+        let snap = Snapshot {
+            status: Some(doc),
+            rates: crate::rates::Rates {
+                prefill_batch_tps: Some(6000.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let data = pane_data(&snap, 2, ViewState::default(), false);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 12)).unwrap();
+        term.draw(|frame| render_requests(frame, &data, frame.area()))
+            .unwrap();
+        let content = buffer_text(term.backend().buffer(), 120, 12);
+        // 12,000 remaining prompt tokens at 6,000 tok/s is 2 s.
+        assert!(content.contains("#7"), "{content:?}");
+        assert!(content.contains("eta 2s"), "{content:?}");
     }
 
     /// splash 1.9.0: the limit row names the lanes memory runs of the

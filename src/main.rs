@@ -483,13 +483,16 @@ impl App {
             // Splash Menu Bar's semantics: the live batch speed while
             // the phase runs, nil between phases. The server's smoothed
             // decode_tokens_per_second barely moves and made flat graphs.
+            // The live speed comes from the server's batch where it
+            // reports one (splash <= 1.9.1) and from the counters
+            // otherwise (splash 1.9.2 dropped the batch).
             decode_tps: if decoding_now {
-                doc.and_then(|d| d.current_decode_tps())
+                doc.and_then(|d| crate::rates::live_decode_tps(d, &rates))
             } else {
                 None
             },
             prefill_tps: if prefilling_now {
-                doc.and_then(|d| d.current_prefill_tps())
+                doc.and_then(|d| crate::rates::live_prefill_tps(d, &rates))
             } else {
                 None
             },

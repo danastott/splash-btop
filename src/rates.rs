@@ -2,15 +2,18 @@
 //! classification the THROUGHPUT arrows read. A rate is a delta between
 //! two observations of a monotonically growing counter divided by the
 //! seconds between them — so the caller passes the elapsed seconds in
-//! and nothing here reads a clock. A counter that goes down (the server
+//! and nothing here reads a clock. The batch speeds are the exception:
+//! they divide a token delta by the GPU wall time the batch consumed,
+//! so they need no elapsed span. A counter that goes down (the server
 //! restarted) or is missing yields None for that tick and re-baselines;
 //! the first observation of any counter also yields None.
 
 use crate::status::StatusDoc;
 
-/// One tick's rates: every figure per second, None when the counter
+/// One tick's rates: every figure per second, except the two batch
+/// speeds, which are tokens per GPU-second. None when the counter
 /// behind it cannot yield one (first observation, restart, missing
-/// field, no elapsed time).
+/// field, no elapsed time for the wall-clock figures).
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Rates {
     /// Completed requests per second (`requests.completed`).
@@ -22,6 +25,10 @@ pub struct Rates {
     pub output_tps: Option<f64>,
     /// Prompt tokens per second (`metrics.prefill_input_tokens`).
     pub prompt_tps: Option<f64>,
+    /// Decode tokens per GPU-second between this tick and the previous one.
+    pub decode_batch_tps: Option<f64>,
+    /// Prefill tokens per GPU-second between this tick and the previous one.
+    pub prefill_batch_tps: Option<f64>,
     /// SSD written megabytes per second (`disk.written_bytes`).
     pub ssd_write_mbs: Option<f64>,
     /// SSD read megabytes per second (`disk.read_bytes`).
@@ -42,6 +49,8 @@ struct Prev {
     errors: Option<i64>,
     out_tokens: Option<i64>,
     in_tokens: Option<i64>,
+    decode_wall: Option<f64>,
+    prefill_wall: Option<f64>,
     written: Option<i64>,
     read: Option<i64>,
     weights: Option<i64>,
@@ -56,6 +65,8 @@ struct Counters {
     errors: Option<i64>,
     out_tokens: Option<i64>,
     in_tokens: Option<i64>,
+    decode_wall: Option<f64>,
+    prefill_wall: Option<f64>,
     written: Option<i64>,
     read: Option<i64>,
     weights: Option<i64>,
@@ -75,6 +86,8 @@ impl Counters {
             errors,
             out_tokens: doc.decode_output_tokens().map(|v| v as i64),
             in_tokens: doc.prefill_input_tokens().map(|v| v as i64),
+            decode_wall: doc.decode_wall_ms(),
+            prefill_wall: doc.prefill_wall_ms(),
             written: doc.disk_written_bytes(),
             read: doc.disk_read_bytes(),
             weights: doc.weights_read_bytes().map(|v| v as i64),
@@ -84,8 +97,9 @@ impl Counters {
 }
 
 /// The previous tick's counters: feed it each tick's document and the
-/// seconds since the previous call, get per-second rates back. The
-/// first observation of a counter yields None (there is nothing to
+/// seconds since the previous call, get per-second rates back (the two
+/// batch speeds are tokens per GPU-second instead). The first
+/// observation of a counter yields None (there is nothing to
 /// difference against yet); a counter that goes down means the server
 /// restarted — that tick yields None for it and the lower value becomes
 /// the new baseline; a missing field yields None and clears the slot,
@@ -103,9 +117,11 @@ impl RateTracker {
     /// Observe one tick. `doc` None (a failing fetch carries no fresh
     /// counters) leaves the tracker untouched and yields no rates —
     /// the stale document must not feed the deltas. `elapsed` None or
-    /// not a positive finite number yields no rates either, but still
-    /// baselines: the next tick differences against this observation
-    /// rather than dividing by a broken span.
+    /// not a positive finite number yields no wall-clock rates, but
+    /// still baselines: the next tick differences against this
+    /// observation rather than dividing by a broken span. The batch
+    /// speeds divide by GPU wall time instead, so they are computed
+    /// whether or not `elapsed` is usable.
     pub fn update(&mut self, doc: Option<&StatusDoc>, elapsed: Option<f64>) -> Rates {
         let Some(doc) = doc else {
             return Rates::default();
@@ -113,7 +129,25 @@ impl RateTracker {
         let counters = Counters::from(doc);
         let valid = elapsed.is_some_and(|e| e.is_finite() && e > 0.0);
         let elapsed = elapsed.unwrap_or(1.0);
-        let mut rates = Rates::default();
+        // Difference the batch counters against the previous baseline
+        // before the wall-clock rates below overwrite `self.prev`
+        // in place; reading them afterwards would difference a
+        // counter against itself.
+        let mut rates = Rates {
+            decode_batch_tps: batch_rate(
+                self.prev.out_tokens,
+                self.prev.decode_wall,
+                counters.out_tokens,
+                counters.decode_wall,
+            ),
+            prefill_batch_tps: batch_rate(
+                self.prev.in_tokens,
+                self.prev.prefill_wall,
+                counters.in_tokens,
+                counters.prefill_wall,
+            ),
+            ..Default::default()
+        };
         if valid {
             rates.requests_per_second = rate(&mut self.prev.completed, counters.completed, elapsed);
             rates.error_rate = rate(&mut self.prev.errors, counters.errors, elapsed);
@@ -129,6 +163,8 @@ impl RateTracker {
             errors: counters.errors,
             out_tokens: counters.out_tokens,
             in_tokens: counters.in_tokens,
+            decode_wall: counters.decode_wall,
+            prefill_wall: counters.prefill_wall,
             written: counters.written,
             read: counters.read,
             weights: counters.weights,
@@ -136,6 +172,22 @@ impl RateTracker {
         };
         rates
     }
+}
+
+/// The live decode speed: splash <= 1.9.1 reports the current batch's
+/// `tokens_per_second` directly, and it wins unchanged. splash 1.9.2
+/// dropped the batch objects, so the counter-derived GPU-second speed
+/// from `rates` stands in instead.
+pub fn live_decode_tps(doc: &StatusDoc, rates: &Rates) -> Option<f64> {
+    doc.current_decode_tps().or(rates.decode_batch_tps)
+}
+
+/// The live prefill speed: splash <= 1.9.1 reports the current batch's
+/// `tokens_per_second` directly, and it wins unchanged. splash 1.9.2
+/// dropped the batch objects, so the counter-derived GPU-second speed
+/// from `rates` stands in instead.
+pub fn live_prefill_tps(doc: &StatusDoc, rates: &Rates) -> Option<f64> {
+    doc.current_prefill_tps().or(rates.prefill_batch_tps)
 }
 
 /// One counter's per-second rate: None on a first observation, a
@@ -157,6 +209,30 @@ fn rate(prev: &mut Option<i64>, cur: Option<i64>, elapsed: f64) -> Option<f64> {
 /// SSD counters' size reads best in).
 fn mbs(prev: &mut Option<i64>, cur: Option<i64>, elapsed: f64) -> Option<f64> {
     rate(prev, cur, elapsed).map(|v| v / 1_000_000.0)
+}
+
+/// A batch's tokens per GPU-second between two observations of its
+/// token counter and its GPU wall-time counter: the token delta over
+/// the wall milliseconds elapsed, in seconds. None when any reading
+/// is missing (a rate never spans a gap), when the tokens did not
+/// advance, or when the wall time did not advance — a counter that
+/// went down is a server restart, whose new baseline yields no rate
+/// this tick either.
+fn batch_rate(
+    prev_tokens: Option<i64>,
+    prev_wall: Option<f64>,
+    cur_tokens: Option<i64>,
+    cur_wall: Option<f64>,
+) -> Option<f64> {
+    let (prev_tokens, prev_wall, cur_tokens, cur_wall) =
+        (prev_tokens?, prev_wall?, cur_tokens?, cur_wall?);
+    let d_tokens = cur_tokens - prev_tokens;
+    let d_wall_ms = cur_wall - prev_wall;
+    if d_tokens <= 0 || d_wall_ms <= 0.0 {
+        return None;
+    }
+    let rate = d_tokens as f64 / (d_wall_ms / 1000.0);
+    (rate.is_finite() && rate > 0.0).then_some(rate)
 }
 
 // MARK: - Trend
@@ -377,6 +453,156 @@ mod tests {
         let d2 = doc(&completed_doc(130));
         let r = t.update(Some(&d2), Some(1.0));
         assert_eq!(r.requests_per_second, Some(0.0), "counter held steady");
+    }
+
+    /// The batch speeds difference the token counters against the GPU
+    /// wall-time counters, in tokens per GPU-second — and need no
+    /// elapsed span, so a second `update` with `elapsed` None rates
+    /// them just as a timed one would.
+    #[test]
+    fn test_batch_rates_from_counters() {
+        let mut t = RateTracker::new();
+        let d0 = doc(r#"{
+            "metrics": {"decode_output_tokens": 500, "decode_wall_ms": 4000,
+                        "prefill_input_tokens": 1000, "prefill_wall_ms": 200}
+        }"#);
+        let r = t.update(Some(&d0), None);
+        assert_eq!(r.decode_batch_tps, None, "first observation");
+        assert_eq!(r.prefill_batch_tps, None, "first observation");
+        let d1 = doc(r#"{
+            "metrics": {"decode_output_tokens": 700, "decode_wall_ms": 5000,
+                        "prefill_input_tokens": 4000, "prefill_wall_ms": 700}
+        }"#);
+        let r = t.update(Some(&d1), None);
+        assert_eq!(r.decode_batch_tps, Some(200.0)); // 200 tokens / 1.0 GPU-s
+        assert_eq!(r.prefill_batch_tps, Some(6000.0)); // 3000 tokens / 0.5 GPU-s
+    }
+
+    /// A counter that goes down — tokens or wall time — is a restart:
+    /// that tick yields None, the lower value re-baselines, and the
+    /// next tick advancing from the new baseline rates again.
+    #[test]
+    fn test_batch_rates_restart_rebases() {
+        let mut t = RateTracker::new();
+        let d0 = doc(r#"{
+            "metrics": {"decode_output_tokens": 500, "decode_wall_ms": 4000,
+                        "prefill_input_tokens": 1000, "prefill_wall_ms": 200}
+        }"#);
+        t.update(Some(&d0), None);
+        let down = doc(r#"{
+            "metrics": {"decode_output_tokens": 100, "decode_wall_ms": 1000,
+                        "prefill_input_tokens": 500, "prefill_wall_ms": 100}
+        }"#);
+        let r = t.update(Some(&down), Some(1.0));
+        assert_eq!(r.decode_batch_tps, None, "counters went down");
+        assert_eq!(r.prefill_batch_tps, None, "counters went down");
+        let after = doc(r#"{
+            "metrics": {"decode_output_tokens": 300, "decode_wall_ms": 2000,
+                        "prefill_input_tokens": 2000, "prefill_wall_ms": 600}
+        }"#);
+        let r = t.update(Some(&after), Some(1.0));
+        assert_eq!(r.decode_batch_tps, Some(200.0));
+        assert_eq!(r.prefill_batch_tps, Some(3000.0));
+        // Wall time alone going down is a restart too, even while the
+        // token counter advances.
+        let wall_down = doc(r#"{
+            "metrics": {"decode_output_tokens": 500, "decode_wall_ms": 1500,
+                        "prefill_input_tokens": 3500, "prefill_wall_ms": 1100}
+        }"#);
+        let r = t.update(Some(&wall_down), Some(1.0));
+        assert_eq!(r.decode_batch_tps, None, "wall counter went down");
+        assert_eq!(r.prefill_batch_tps, Some(3000.0));
+        let next = doc(r#"{
+            "metrics": {"decode_output_tokens": 700, "decode_wall_ms": 2500,
+                        "prefill_input_tokens": 5000, "prefill_wall_ms": 1600}
+        }"#);
+        let r = t.update(Some(&next), Some(1.0));
+        assert_eq!(r.decode_batch_tps, Some(200.0));
+        assert_eq!(r.prefill_batch_tps, Some(3000.0));
+    }
+
+    /// Idle tokens rate None, and a missing wall field clears the
+    /// baseline: the first document carrying it again re-baselines
+    /// rather than differencing across the gap.
+    #[test]
+    fn test_batch_rates_idle_and_missing_wall() {
+        let mut t = RateTracker::new();
+        let d0 = doc(r#"{
+            "metrics": {"decode_output_tokens": 500, "decode_wall_ms": 4000,
+                        "prefill_input_tokens": 1000, "prefill_wall_ms": 200}
+        }"#);
+        t.update(Some(&d0), None);
+        let idle = doc(r#"{
+            "metrics": {"decode_output_tokens": 500, "decode_wall_ms": 5000,
+                        "prefill_input_tokens": 1000, "prefill_wall_ms": 200}
+        }"#);
+        let r = t.update(Some(&idle), Some(1.0));
+        assert_eq!(r.decode_batch_tps, None, "no tokens advanced");
+        assert_eq!(r.prefill_batch_tps, None, "no tokens advanced");
+        let gone =
+            doc(r#"{"metrics": {"decode_output_tokens": 700, "prefill_input_tokens": 2000}}"#);
+        let r = t.update(Some(&gone), Some(1.0));
+        assert_eq!(r.decode_batch_tps, None, "wall field missing");
+        assert_eq!(r.prefill_batch_tps, None, "wall field missing");
+        let back = doc(r#"{
+            "metrics": {"decode_output_tokens": 900, "decode_wall_ms": 6000,
+                        "prefill_input_tokens": 3000, "prefill_wall_ms": 700}
+        }"#);
+        let r = t.update(Some(&back), Some(1.0));
+        assert_eq!(r.decode_batch_tps, None, "first since the gap");
+        assert_eq!(r.prefill_batch_tps, None, "first since the gap");
+        let next = doc(r#"{
+            "metrics": {"decode_output_tokens": 1100, "decode_wall_ms": 7000,
+                        "prefill_input_tokens": 6000, "prefill_wall_ms": 1200}
+        }"#);
+        let r = t.update(Some(&next), Some(1.0));
+        assert_eq!(r.decode_batch_tps, Some(200.0));
+        assert_eq!(r.prefill_batch_tps, Some(6000.0));
+    }
+
+    /// A failing fetch leaves the batch baselines untouched, so the
+    /// next good poll still differences against the last good one.
+    #[test]
+    fn test_batch_rates_no_doc_keeps_baseline() {
+        let mut t = RateTracker::new();
+        let d0 = doc(r#"{
+            "metrics": {"decode_output_tokens": 500, "decode_wall_ms": 4000,
+                        "prefill_input_tokens": 1000, "prefill_wall_ms": 200}
+        }"#);
+        t.update(Some(&d0), None);
+        assert_eq!(t.update(None, Some(1.0)), Rates::default());
+        let d1 = doc(r#"{
+            "metrics": {"decode_output_tokens": 700, "decode_wall_ms": 5000,
+                        "prefill_input_tokens": 4000, "prefill_wall_ms": 700}
+        }"#);
+        let r = t.update(Some(&d1), Some(1.0));
+        assert_eq!(r.decode_batch_tps, Some(200.0));
+        assert_eq!(r.prefill_batch_tps, Some(6000.0));
+    }
+
+    /// The legacy batch speed wins when a document carries one;
+    /// without it the counter-derived speed stands in, and with
+    /// neither there is no speed.
+    #[test]
+    fn test_live_tps_prefers_legacy_batch() {
+        let rates = Rates {
+            decode_batch_tps: Some(200.0),
+            prefill_batch_tps: Some(6000.0),
+            ..Default::default()
+        };
+        let legacy = doc(r#"{
+            "metrics": {
+                "current_decode_batch": {"width": 1, "tokens_per_second": 66.4},
+                "current_prefill_batch": {"width": 2, "tokens_per_second": 931.8}
+            }
+        }"#);
+        assert_eq!(live_decode_tps(&legacy, &rates), Some(66.4));
+        assert_eq!(live_prefill_tps(&legacy, &rates), Some(931.8));
+        let no_batch = doc(r#"{"metrics": {}}"#);
+        assert_eq!(live_decode_tps(&no_batch, &rates), Some(200.0));
+        assert_eq!(live_prefill_tps(&no_batch, &rates), Some(6000.0));
+        assert_eq!(live_decode_tps(&no_batch, &Rates::default()), None);
+        assert_eq!(live_prefill_tps(&no_batch, &Rates::default()), None);
     }
 
     /// The trend compares the newest ten against the thirty before:

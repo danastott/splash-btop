@@ -106,7 +106,12 @@ splash-btop --no-color
   batch speed, TTFT, ITL and decode-gap percentiles (splash 1.8.1+
   counts the engine's GPU-share pauses among the gaps; splash 1.9.0 adds
   the `--decode-gap` bound beside them when the row has room), total
-  output tokens, DFlash2 draft acceptance. A trend arrow rides the TTFT and
+  output tokens, DFlash2 draft acceptance. splash 1.9.2 removed the batch
+  speeds from `/status` (schema 9), so the live decode and prefill speed
+  is derived from the change in the server's cumulative token and
+  GPU-time counters between two polls; older servers' batch speeds are
+  used as before, and the `now` row shows the batch width `(bN)` only
+  where the server reports one. A trend arrow rides the TTFT and
   ITL p50s when the recent window turns against them: ↑ for a rise,
   ↓ for a fall — higher TTFT and ITL are worse.
 - **Scheduler** — active state (idle/prefilling/decoding),
