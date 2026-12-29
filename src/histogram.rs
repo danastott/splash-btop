@@ -264,7 +264,7 @@ impl LatencyWindows {
         LatencyRow {
             name: name.to_string(),
             count: basis.count,
-            mean: (basis.count > 0).then(|| basis.sum / basis.count as f64),
+            mean: (basis.count > 0).then_some(basis.sum / basis.count as f64),
             p50: percentile(&basis, 0.50),
             p95: percentile(&basis, 0.95),
             p99: percentile(&basis, 0.99),
