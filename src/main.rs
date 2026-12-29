@@ -443,11 +443,11 @@ impl App {
             .unwrap_or_default();
         // 4. Today's request/output counts: splashmenubar persists a daily
         // baseline of splash's lifetime counters so its TODAY block
-        // survives restarts; the server log carries no date, so do the
-        // same against a small state file beside the config. Only roll
-        // with live counters: rebasing to (0, 0) during an outage would
-        // store a zero baseline, and the server's whole lifetime would
-        // read as "today" once it returns.
+        // survives restarts; /status carries no date (the server log only
+        // since splash 1.9.3), so do the same against a small state file
+        // beside the config. Only roll with live counters: rebasing to
+        // (0, 0) during an outage would store a zero baseline, and the
+        // server's whole lifetime would read as "today" once it returns.
         if let Some(doc) = self.server.as_ref().map(|s| &s.doc) {
             let completed = doc.requests_completed().unwrap_or(0).max(0) as u64;
             let output = doc.decode_output_tokens().unwrap_or(0.0).max(0.0) as u64;

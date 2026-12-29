@@ -1,7 +1,8 @@
 //! Today's request and output counts. splashmenubar persists a daily
 //! baseline of splash's lifetime counters so its TODAY block survives its
-//! own restarts; /status and the server log carry no date, so do the same:
-//! a small JSON beside the config, rebased when the local date changes.
+//! own restarts; /status carries no date (the server log only since splash
+//! 1.9.3), so do the same: a small JSON beside the config, rebased when the
+//! local date changes.
 
 use std::path::PathBuf;
 

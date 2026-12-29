@@ -18,8 +18,8 @@ use crate::procutil;
 pub struct LogRequest {
     pub request_id: Option<i64>,
     pub is_started: bool,
-    /// The line's "HH:MM:SS" prefix, when it carried one (the log has no
-    /// date of its own).
+    /// The line's "HH:MM:SS" time, when it carried one. The date splash
+    /// 1.9.3 puts before it is dropped: the timeline columns are time-only.
     pub clock: Option<String>,
     pub input: Option<i64>,
     pub cached: Option<i64>,
@@ -363,25 +363,58 @@ pub enum Parsed {
     None,
 }
 
+/// Splits a log line's timestamp from its text: "HH:MM:SS " up to splash
+/// 1.9.2, "YYYY-MM-DD HH:MM:SS " since 1.9.3. Yields the "HH:MM:SS" part
+/// and the rest; a line with no timestamp (or a date without a time after
+/// it) comes back whole.
+fn split_timestamp(line: &str) -> (Option<&str>, &str) {
+    let bytes = line.as_bytes();
+    let after_date = if bytes.len() > 11 && bytes[10] == b' ' && is_date(&bytes[..10]) {
+        &line[11..]
+    } else {
+        line
+    };
+    let b = after_date.as_bytes();
+    if b.len() > 9 && b[8] == b' ' && is_clock(&b[..8]) {
+        (Some(&after_date[..8]), &after_date[9..])
+    } else {
+        (None, line)
+    }
+}
+
+/// "YYYY-MM-DD" as ASCII bytes.
+fn is_date(b: &[u8]) -> bool {
+    b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                *c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+}
+
+/// "HH:MM:SS" as ASCII bytes.
+fn is_clock(b: &[u8]) -> bool {
+    b.len() == 8
+        && b.iter().enumerate().all(|(i, c)| {
+            if i % 3 == 2 {
+                *c == b':'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+}
+
 pub fn parse_line(line: &str) -> Parsed {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Parsed::None;
     }
 
-    // Strip a leading "HH:MM:SS " timestamp for prefix-based matches.
-    let mut body = trimmed;
-    let mut clock: Option<String> = None;
-    if trimmed.len() > 9
-        && trimmed.as_bytes()[8] == b' '
-        && trimmed[..8]
-            .chars()
-            .enumerate()
-            .all(|(i, c)| (i % 3 == 2 && c == ':') || c.is_ascii_digit())
-    {
-        clock = Some(trimmed[..8].to_string());
-        body = &trimmed[9..];
-    }
+    // Strip the leading timestamp for prefix-based matches.
+    let (clock, body) = split_timestamp(trimmed);
+    let clock = clock.map(str::to_string);
 
     // Thermal state: nominal → fair
     if let Some(rest) = body.strip_prefix("Thermal state:") {
@@ -567,6 +600,158 @@ mod tests {
             Parsed::Event(e) => assert_eq!(e.kind, "weights"),
             other => panic!("expected an event, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_split_timestamp_both_formats() {
+        assert_eq!(
+            split_timestamp("09:46:56 Started · request 7"),
+            (Some("09:46:56"), "Started · request 7")
+        );
+        assert_eq!(
+            split_timestamp("2026-12-25 23:59:59 Started · request 7"),
+            (Some("23:59:59"), "Started · request 7")
+        );
+        // No timestamp, a date with no time after it, or a malformed one:
+        // the whole line back and no clock.
+        for line in [
+            "Started · request 7",
+            "2026-12-25 Started · request 7",
+            "2026-12-25 23:59 Ready",
+            "20261225 23:59:59 Ready",
+            "09:46:56",
+            "2026-12-25 09:46:56",
+            // Multibyte text where a timestamp would end must not panic.
+            "09:46:5é Ready",
+            "2026-12-2é 09:46:56 Ready",
+        ] {
+            assert_eq!(split_timestamp(line), (None, line));
+        }
+    }
+
+    #[test]
+    fn test_dated_lines_parse_like_bare_ones() {
+        // splash 1.9.3 writes the date before the time: the grammar after
+        // it, the clock and the event text are the same either way.
+        for prefix in ["09:00:00 ", "2026-12-25 09:00:00 "] {
+            let line = |rest: &str| format!("{prefix}{rest}");
+
+            match parse_line(&line("Started · request 7 · input 1204 · cached 1100")) {
+                Parsed::Request(r) => {
+                    assert!(r.is_started);
+                    assert_eq!(r.request_id, Some(7));
+                    assert_eq!(r.input, Some(1204));
+                    assert_eq!(r.cached, Some(1100));
+                    assert_eq!(r.clock.as_deref(), Some("09:00:00"));
+                }
+                other => panic!("{prefix:?}: expected a request, got {other:?}"),
+            }
+
+            match parse_line(&line(
+                "Done · request 7 · input 1204 · output 312 · TTFT 1.2s · 298 tok/s",
+            )) {
+                Parsed::Request(r) => {
+                    assert!(!r.is_started);
+                    assert_eq!(r.output, Some(312));
+                    assert_eq!(r.tokens_per_second, Some(298.0));
+                    assert_eq!(r.clock.as_deref(), Some("09:00:00"));
+                }
+                other => panic!("{prefix:?}: expected a request, got {other:?}"),
+            }
+
+            match parse_line(&line("Retry · request 7 · after the engine restart")) {
+                Parsed::Request(r) => {
+                    assert!(r.retried);
+                    assert_eq!(r.request_id, Some(7));
+                    assert_eq!(r.clock.as_deref(), Some("09:00:00"));
+                }
+                other => panic!("{prefix:?}: expected a request, got {other:?}"),
+            }
+
+            for (rest, kind, text) in [
+                (
+                    "Thermal state: nominal → fair",
+                    "thermal",
+                    "thermal nominal → fair",
+                ),
+                (
+                    "Weights loaded in 3.08 s.",
+                    "weights",
+                    "Weights loaded in 3.08 s.",
+                ),
+                ("Loading · some-model", "loading", "some-model"),
+                (
+                    "Ready · some-model · context 256K",
+                    "ready",
+                    "Ready · some-model · context 256K",
+                ),
+            ] {
+                match parse_line(&line(rest)) {
+                    Parsed::Event(e) => {
+                        assert_eq!(e.kind, kind, "{prefix:?}{rest}");
+                        assert_eq!(e.text, text, "{prefix:?}{rest}");
+                        assert_eq!(e.clock.as_deref(), Some("09:00:00"), "{prefix:?}{rest}");
+                    }
+                    other => panic!("{prefix:?}{rest}: expected an event, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_tail_reads_a_log_that_gains_dates_midway() {
+        // One server.log across an upgrade to splash 1.9.3: bare-time lines,
+        // then dated ones.
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("server.log");
+        let mut tail = RequestLog::new();
+        tail.use_log(log.clone());
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&log)
+            .unwrap();
+        writeln!(file, "09:00:00 Started · request 5 · input 100").unwrap();
+        writeln!(
+            file,
+            "09:00:05 Done · request 5 · input 100 · output 50 · TTFT 0.5s · 200 tok/s"
+        )
+        .unwrap();
+        writeln!(file, "09:00:06 Thermal state: nominal → fair").unwrap();
+        tail.poll();
+
+        writeln!(file, "2026-12-25 09:10:00 Started · request 6 · input 100").unwrap();
+        writeln!(
+            file,
+            "2026-12-25 09:10:04 Done · request 6 · input 100 · output 40 · TTFT 0.4s · 100 tok/s"
+        )
+        .unwrap();
+        writeln!(file, "2026-12-25 09:10:05 Thermal state: fair → nominal").unwrap();
+        tail.poll();
+
+        assert!(tail.open().is_empty());
+        let finished: Vec<_> = tail
+            .finished()
+            .iter()
+            .map(|r| (r.request_id, r.clock.as_deref()))
+            .collect();
+        assert_eq!(
+            finished,
+            [(Some(6), Some("09:10:04")), (Some(5), Some("09:00:05"))]
+        );
+        let events: Vec<_> = tail
+            .events()
+            .iter()
+            .map(|e| (e.text.as_str(), e.clock.as_deref()))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                ("thermal fair → nominal", Some("09:10:05")),
+                ("thermal nominal → fair", Some("09:00:06")),
+            ]
+        );
     }
 
     #[test]
